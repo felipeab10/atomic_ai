@@ -1,0 +1,218 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Atomic Proxy — Pool de Modelos</title>
+<style>
+  :root {
+    color-scheme: dark;
+    --bg: #14171c; --panel: #1c2027; --border: #2c323d; --text: #e6e9ee;
+    --muted: #9aa4b2; --accent: #4f8cff; --accent-off: #3a3f47;
+    --free: #41c98a; --paid: #c9a441; --cool: #e06c5a; --ok: #41c98a;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; font: 14px system-ui, sans-serif; background: var(--bg); color: var(--text); }
+  header, main { max-width: 1100px; margin: 0 auto; padding: 16px 20px; }
+  h1 { font-size: 20px; margin: 0 0 4px; }
+  .subtitle { color: var(--muted); margin: 0 0 12px; }
+  .chips { display: flex; gap: 8px; flex-wrap: wrap; margin: 10px 0 16px; }
+  .chip { background: var(--panel); border: 1px solid var(--border); border-radius: 999px; padding: 4px 12px; color: var(--muted); }
+  .chip b { color: var(--text); }
+  .toolbar { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; margin-bottom: 12px; }
+  input[type="search"], select {
+    background: var(--panel); color: var(--text); border: 1px solid var(--border);
+    border-radius: 8px; padding: 8px 10px; font-size: 14px;
+  }
+  input[type="search"] { flex: 1 1 260px; }
+  button {
+    background: var(--accent); color: #fff; border: 0; border-radius: 8px;
+    padding: 8px 14px; font-size: 14px; cursor: pointer;
+  }
+  button.secondary { background: var(--accent-off); }
+  button:hover { filter: brightness(1.15); }
+  button:disabled { opacity: .55; cursor: wait; }
+  .error { color: var(--cool); margin: 8px 0; white-space: pre-wrap; }
+  table { width: 100%; border-collapse: collapse; background: var(--panel); border: 1px solid var(--border); border-radius: 10px; overflow: hidden; }
+  th, td { padding: 8px 10px; text-align: left; border-bottom: 1px solid var(--border); vertical-align: middle; }
+  th { color: var(--muted); font-weight: 600; font-size: 12px; text-transform: uppercase; letter-spacing: .04em; }
+  tr:last-child td { border-bottom: 0; }
+  .model-id { font-family: ui-monospace, monospace; font-size: 13px; word-break: break-all; }
+  .model-name { color: var(--muted); font-size: 12px; }
+  .badge { border-radius: 999px; padding: 2px 8px; font-size: 12px; white-space: nowrap; }
+  .badge.free { background: rgba(65,201,138,.15); color: var(--free); }
+  .badge.paid { background: rgba(201,164,65,.15); color: var(--paid); }
+  .status { white-space: nowrap; font-size: 13px; }
+  .status.on { color: var(--ok); }
+  .status.off { color: var(--muted); }
+  .status.cool { color: var(--cool); }
+  .toggle { padding: 6px 10px; font-size: 13px; white-space: nowrap; }
+  .toggle.off { background: var(--accent-off); }
+  .clear-cool { background: transparent; color: var(--cool); padding: 6px 8px; font-size: 13px; }
+  .empty { color: var(--muted); padding: 24px; text-align: center; }
+  .num { font-variant-numeric: tabular-nums; white-space: nowrap; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Atomic Proxy — Pool de Modelos</h1>
+  <p class="subtitle">
+    Modelos do catálogo do upstream que podem ser sorteados para as subtarefas
+    (<code>RANDOM_FREE_SUBTASK_MODELS</code>). Desligar um modelo tira ele do sorteio
+    até você religar; modelo em cooldown (falhou há pouco) volta sozinho após
+    o tempo de cooldown.
+  </p>
+  <div class="chips" id="chips">carregando…</div>
+  <div class="toolbar">
+    <input type="search" id="search" placeholder="Buscar por nome do modelo ou provider…">
+    <select id="filter">
+      <option value="all">Todos</option>
+      <option value="selectable">No sorteio</option>
+      <option value="disabled">Fora do sorteio</option>
+      <option value="cooling">Em cooldown</option>
+      <option value="free">Free no id</option>
+    </select>
+    <button id="refresh-catalog" class="secondary">Atualizar catálogo</button>
+    <button id="clear-cooldowns" class="secondary">Limpar cooldowns</button>
+  </div>
+  <div class="error" id="error"></div>
+</header>
+<main>
+  <table>
+    <thead>
+      <tr>
+        <th>Modelo</th><th>Tipo</th><th>Contexto</th><th>Preço (prompt/completion)</th><th>Status</th><th></th>
+      </tr>
+    </thead>
+    <tbody id="rows"></tbody>
+  </table>
+  <p class="empty" id="empty" hidden>Nenhum modelo neste filtro.</p>
+</main>
+<script>
+"use strict";
+const $ = (id) => document.getElementById(id);
+const state = { models: [], cooldownSeconds: 600 };
+
+function esc(value) {
+  return String(value ?? "").replace(/[&<>"']/g, (c) =>
+    ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+}
+function fmtContext(n) {
+  if (!n) return "—";
+  if (n >= 1_000_000) return (n / 1_000_000).toFixed(n % 1_000_000 ? 1 : 0) + "M";
+  if (n >= 1000) return Math.round(n / 1000) + "k";
+  return String(n);
+}
+function fmtPricing(p) {
+  if (!p || typeof p !== "object") return "—";
+  const a = p.prompt ?? p.input ?? "";
+  const b = p.completion ?? p.output ?? "";
+  return (a || b) ? `${a} / ${b}` : "—";
+}
+function fmtRemaining(sec) {
+  const m = Math.floor(sec / 60), s = sec % 60;
+  return m > 0 ? `${m}m${String(s).padStart(2, "0")}s` : `${s}s`;
+}
+function matches(model) {
+  const q = $("search").value.trim().toLowerCase();
+  const hay = `${model.id} ${model.provider || ""} ${model.display_name || ""}`.toLowerCase();
+  if (q && !hay.includes(q)) return false;
+  switch ($("filter").value) {
+    case "selectable": return model.selectable;
+    case "disabled": return !model.selectable;
+    case "cooling": return model.cooling_down;
+    case "free": return model.free;
+    default: return true;
+  }
+}
+function renderChips(data) {
+  $("chips").innerHTML =
+    `<span class="chip">Total <b>${data.total_models}</b></span>` +
+    `<span class="chip">No sorteio <b>${data.selectable_models}</b></span>` +
+    `<span class="chip">Free no id <b>${data.free_models}</b></span>` +
+    `<span class="chip">Em cooldown <b>${data.cooling_models}</b> (máx ${Math.round(data.cooldown_seconds / 60)} min)</span>`;
+}
+function renderRows() {
+  const rows = state.models.filter(matches);
+  $("empty").hidden = rows.length > 0;
+  $("rows").innerHTML = rows.map((m) => {
+    const status = m.cooling_down
+      ? `<span class="status cool">cooldown ${fmtRemaining(m.cooldown_remaining_seconds)}</span>`
+      : m.selectable
+        ? `<span class="status on">no sorteio</span>`
+        : `<span class="status off">fora do sorteio</span>`;
+    const toggle = m.selectable
+      ? `<button class="toggle secondary" data-action="toggle" data-id="${esc(m.id)}" data-enabled="false">Remover</button>`
+      : `<button class="toggle" data-action="toggle" data-id="${esc(m.id)}" data-enabled="true">Adicionar</button>`;
+    const clear = m.cooling_down
+      ? `<button class="clear-cool" data-action="clear" data-id="${esc(m.id)}">limpar cooldown</button>` : "";
+    return `<tr>
+      <td><div class="model-id">${esc(m.id)}</div>
+          <div class="model-name">${esc(m.display_name || m.provider || "")}</div></td>
+      <td><span class="badge ${m.free ? "free" : "paid"}">${m.free ? "free" : "pago"}</span></td>
+      <td class="num">${fmtContext(m.context_length)}</td>
+      <td class="num">${esc(fmtPricing(m.pricing))}</td>
+      <td>${status}</td>
+      <td style="white-space:nowrap">${toggle} ${clear}</td>
+    </tr>`;
+  }).join("");
+}
+async function load() {
+  $("error").textContent = "";
+  try {
+    const resp = await fetch("/admin/models");
+    if (!resp.ok) throw new Error(`GET /admin/models → ${resp.status}`);
+    const data = await resp.json();
+    state.models = data.models;
+    state.cooldownSeconds = data.cooldown_seconds;
+    renderChips(data);
+    renderRows();
+  } catch (err) {
+    $("error").textContent = String(err);
+  }
+}
+async function postJson(url, body) {
+  const resp = await fetch(url, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body || {}),
+  });
+  if (!resp.ok) throw new Error(`POST ${url} → ${resp.status}: ${await resp.text()}`);
+  return resp.json();
+}
+document.addEventListener("click", async (event) => {
+  const btn = event.target.closest("button[data-action]");
+  if (!btn) return;
+  btn.disabled = true;
+  try {
+    if (btn.dataset.action === "toggle") {
+      await postJson("/admin/models/selection", {
+        model_id: btn.dataset.id,
+        selectable: btn.dataset.enabled === "true",
+      });
+    } else if (btn.dataset.action === "clear") {
+      await postJson("/admin/models/cooldown/clear", { model_id: btn.dataset.id });
+    }
+    await load();
+  } catch (err) {
+    $("error").textContent = String(err);
+    btn.disabled = false;
+  }
+});
+$("search").addEventListener("input", renderRows);
+$("filter").addEventListener("change", renderRows);
+$("refresh-catalog").addEventListener("click", async (event) => {
+  event.target.disabled = true;
+  try { await postJson("/admin/models/refresh", {}); await load(); }
+  catch (err) { $("error").textContent = String(err); }
+  event.target.disabled = false;
+});
+$("clear-cooldowns").addEventListener("click", async () => {
+  try { await postJson("/admin/models/cooldown/clear", {}); await load(); }
+  catch (err) { $("error").textContent = String(err); }
+});
+load();
+setInterval(load, 30000);
+</script>
+</body>
+</html>

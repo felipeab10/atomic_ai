@@ -87,13 +87,13 @@ def test_load_archivo_ausente_o_corrupto(tmp_path):
     assert ModelCatalog(corrupt).load_from_disk() is False
 
 
-def test_pick_free_model_solo_free_y_determinista_con_rng_semilla(tmp_path):
-    catalog = ModelCatalog(tmp_path / "c.json")
+def test_pick_free_model_solo_habilitados_y_determinista_con_rng_semilla(tmp_path):
+    # Sin regla de "free": por padrão todo modelo do catálogo está no pool.
+    catalog = ModelCatalog(tmp_path / "c.json", tmp_path / "sel.json")
     catalog.replace(RAW_MODELS)
     rng = random.Random(42)
     picks = {catalog.pick_free_model(rng) for _ in range(20)}
-    assert picks <= {"prov/model-free-a", "prov/model-free-b"}
-    assert len(picks) == 2
+    assert picks == {"prov/model-free-a", "prov/model-free-b", "prov/paid-model"}
 
 
 def test_pick_free_model_sin_catalogo_devuelve_none(tmp_path):
@@ -102,7 +102,7 @@ def test_pick_free_model_sin_catalogo_devuelve_none(tmp_path):
 
 
 def test_cooldown_excluye_al_modelo_que_fallo_del_sorteo(tmp_path):
-    catalog = ModelCatalog(tmp_path / "c.json")
+    catalog = ModelCatalog(tmp_path / "c.json", tmp_path / "sel.json")
     catalog.replace(RAW_MODELS)
     catalog.record_failure("prov/model-free-a", seconds=600, now=1000.0)
 
@@ -110,11 +110,11 @@ def test_cooldown_excluye_al_modelo_que_fallo_del_sorteo(tmp_path):
     assert catalog.cooling_model_ids(now=1001.0) == ["prov/model-free-a"]
     rng = random.Random(42)
     picks = {catalog.pick_free_model(rng, now=1001.0) for _ in range(20)}
-    assert picks == {"prov/model-free-b"}
+    assert picks == {"prov/model-free-b", "prov/paid-model"}
 
 
 def test_cooldown_expira_y_el_modelo_vuelve_al_sorteo(tmp_path):
-    catalog = ModelCatalog(tmp_path / "c.json")
+    catalog = ModelCatalog(tmp_path / "c.json", tmp_path / "sel.json")
     catalog.replace(RAW_MODELS)
     catalog.record_failure("prov/model-free-a", seconds=600, now=1000.0)
 
@@ -122,14 +122,14 @@ def test_cooldown_expira_y_el_modelo_vuelve_al_sorteo(tmp_path):
     assert not catalog.is_cooling_down("prov/model-free-a", now=1600.0)
     rng = random.Random(42)
     picks = {catalog.pick_free_model(rng, now=1600.0) for _ in range(20)}
-    assert picks == {"prov/model-free-a", "prov/model-free-b"}
+    assert picks == {"prov/model-free-a", "prov/model-free-b", "prov/paid-model"}
 
 
 def test_cooldown_todos_enfriados_devuelve_none_y_sucess_limpa(tmp_path):
-    catalog = ModelCatalog(tmp_path / "c.json")
+    catalog = ModelCatalog(tmp_path / "c.json", tmp_path / "sel.json")
     catalog.replace(RAW_MODELS)
-    catalog.record_failure("prov/model-free-a", seconds=600, now=1000.0)
-    catalog.record_failure("prov/model-free-b", seconds=600, now=1000.0)
+    for model_id in ("prov/model-free-a", "prov/model-free-b", "prov/paid-model"):
+        catalog.record_failure(model_id, seconds=600, now=1000.0)
     assert catalog.pick_free_model(now=1001.0) is None
 
     catalog.record_success("prov/model-free-a")
@@ -139,10 +139,34 @@ def test_cooldown_todos_enfriados_devuelve_none_y_sucess_limpa(tmp_path):
 
 def test_cooldown_cero_desactiva(tmp_path, monkeypatch):
     monkeypatch.setattr(settings, "model_cooldown_seconds", 0.0)
-    catalog = ModelCatalog(tmp_path / "c.json")
+    catalog = ModelCatalog(tmp_path / "c.json", tmp_path / "sel.json")
     catalog.replace(RAW_MODELS)
     catalog.record_failure("prov/model-free-a", now=1000.0)
     assert not catalog.is_cooling_down("prov/model-free-a", now=1000.0)
+
+
+def test_selection_desligar_e_religar_persiste(tmp_path):
+    catalog = ModelCatalog(tmp_path / "c.json", tmp_path / "sel.json")
+    catalog.replace(RAW_MODELS)
+    assert catalog.selectable_model_ids() == [
+        "prov/model-free-a", "prov/model-free-b", "prov/paid-model",
+    ]
+
+    assert catalog.set_selectable("prov/model-free-a", False) is False
+    assert catalog.set_selectable("prov/paid-model", False) is False
+    assert not catalog.is_selectable("prov/model-free-a")
+    rng = random.Random(42)
+    assert {catalog.pick_free_model(rng) for _ in range(20)} == {"prov/model-free-b"}
+
+    # Persistido: otra instancia sobre el mismo archivo conserva el pool.
+    reloaded = ModelCatalog(tmp_path / "c.json", tmp_path / "sel.json")
+    reloaded.replace(RAW_MODELS)
+    assert sorted(reloaded.disabled_model_ids) == ["prov/model-free-a", "prov/paid-model"]
+
+    assert catalog.set_selectable("prov/model-free-a", True) is True
+    assert catalog.is_selectable("prov/model-free-a")
+    with pytest.raises(KeyError):
+        catalog.set_selectable("prov/no-existe", False)
 
 
 async def test_refresh_persiste_y_respeta_ttl(tmp_path, monkeypatch):
@@ -446,3 +470,88 @@ async def test_admin_models_refresh(client, monkeypatch, tmp_path):
     assert body["total_models"] == 3
     assert body["free_models"] == 2
     assert (tmp_path / "c.json").exists()
+
+
+# ---------------------------------------------------------------------------
+# Painel web (/admin): lista + liga/desliga do pool de sorteio
+# ---------------------------------------------------------------------------
+
+def _panel_catalog(monkeypatch, tmp_path):
+    import app.main as main_module
+
+    catalog = ModelCatalog(tmp_path / "c.json", tmp_path / "sel.json")
+    catalog.replace(RAW_MODELS)
+    monkeypatch.setattr(main_module, "model_catalog", catalog)
+    return catalog
+
+
+async def test_admin_panel_page_served(client):
+    resp = await client.get("/admin")
+    assert resp.status_code == 200
+    assert resp.headers["content-type"].startswith("text/html")
+    assert "Pool de Modelos" in resp.text
+    assert "/admin/models/selection" in resp.text
+
+
+async def test_admin_models_lista_pool_e_desliga_modelo(client, monkeypatch, tmp_path):
+    catalog = _panel_catalog(monkeypatch, tmp_path)
+
+    resp = await client.get("/admin/models")
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["total_models"] == 3
+    assert body["free_models"] == 2
+    assert body["selectable_models"] == 3  # padrão: todos no pool, sem regra de free
+    by_id = {m["id"]: m for m in body["models"]}
+    assert by_id["prov/model-free-a"]["free"] is True
+    assert by_id["prov/paid-model"]["free"] is False
+    assert by_id["prov/paid-model"]["context_length"] is None
+
+    # Desliga um modelo free e um pago: saem do pool e persiste.
+    for model_id in ("prov/model-free-a", "prov/paid-model"):
+        resp = await client.post(
+            "/admin/models/selection", json={"model_id": model_id, "selectable": False}
+        )
+        assert resp.status_code == 200
+        assert resp.json()["selectable"] is False
+    assert json.loads((tmp_path / "sel.json").read_text()) == {
+        "disabled": ["prov/model-free-a", "prov/paid-model"]
+    }
+    rng = random.Random(42)
+    assert {catalog.pick_free_model(rng) for _ in range(20)} == {"prov/model-free-b"}
+
+    body = (await client.get("/admin/models")).json()
+    assert body["selectable_models"] == 1
+
+    # Religa.
+    resp = await client.post(
+        "/admin/models/selection", json={"model_id": "prov/model-free-a", "selectable": True}
+    )
+    assert resp.json()["selectable"] is True
+
+
+async def test_admin_models_selection_valida_entrada(client, monkeypatch, tmp_path):
+    _panel_catalog(monkeypatch, tmp_path)
+    resp = await client.post(
+        "/admin/models/selection", json={"model_id": "prov/no-existe", "selectable": False}
+    )
+    assert resp.status_code == 404
+    resp = await client.post("/admin/models/selection", json={"model_id": "prov/model-free-a"})
+    assert resp.status_code == 400
+
+
+async def test_admin_cooldown_clear(client, monkeypatch, tmp_path):
+    catalog = _panel_catalog(monkeypatch, tmp_path)
+    catalog.record_failure("prov/model-free-a", seconds=600)
+
+    body = (await client.get("/admin/models")).json()
+    assert body["cooling_models"] == 1
+    entry = next(m for m in body["models"] if m["id"] == "prov/model-free-a")
+    assert entry["cooling_down"] is True
+    assert 0 < entry["cooldown_remaining_seconds"] <= 600
+
+    resp = await client.post(
+        "/admin/models/cooldown/clear", json={"model_id": "prov/model-free-a"}
+    )
+    assert resp.json()["cleared"] == 1
+    assert not catalog.is_cooling_down("prov/model-free-a")

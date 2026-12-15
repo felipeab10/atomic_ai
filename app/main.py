@@ -10,8 +10,10 @@ from collections.abc import AsyncIterator
 from dataclasses import dataclass, field
 from typing import Any, Optional
 
+from pathlib import Path
+
 from fastapi import FastAPI
-from fastapi.responses import JSONResponse, StreamingResponse
+from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
 
 from . import sse
 from .catalog import model_catalog
@@ -380,6 +382,89 @@ async def list_models() -> dict:
             for model_id in model_ids
         ],
     }
+
+
+@app.get("/admin/models")
+async def admin_list_models() -> dict:
+    """Estado do pool de sorteio para o painel web (/admin): todos os
+    modelos do catálogo com flag free (informativa), se está no pool,
+    cooldown restante e metadados (contexto/preço/provider)."""
+    model_catalog.ensure_loaded()
+    models = []
+    for entry in model_catalog.models:
+        model_id = entry["id"]
+        remaining = model_catalog.cooldown_remaining(model_id)
+        models.append(
+            {
+                "id": model_id,
+                "free": bool(entry.get("free")),
+                "selectable": model_catalog.is_selectable(model_id),
+                "cooling_down": remaining > 0,
+                "cooldown_remaining_seconds": int(remaining) if remaining > 0 else 0,
+                "context_length": entry.get("context_length"),
+                "pricing": entry.get("pricing"),
+                "provider": entry.get("provider"),
+                "display_name": entry.get("display_name") or entry.get("name"),
+            }
+        )
+    selectable_count = sum(1 for m in models if m["selectable"])
+    return {
+        "status": "ok",
+        "fetched_at": model_catalog.fetched_at,
+        "cooldown_seconds": settings.model_cooldown_seconds,
+        "total_models": len(models),
+        "free_models": sum(1 for m in models if m["free"]),
+        "selectable_models": selectable_count,
+        "cooling_models": sum(1 for m in models if m["cooling_down"]),
+        "models": models,
+    }
+
+
+@app.post("/admin/models/selection")
+async def admin_set_model_selection(payload: dict[str, Any]) -> JSONResponse:
+    """Liga/desliga um modelo do pool de sorteio (persistido em
+    MODEL_SELECTION_PATH). Body: {"model_id": "...", "selectable": bool}."""
+    model_id = payload.get("model_id")
+    selectable = payload.get("selectable")
+    if not isinstance(model_id, str) or not model_id or not isinstance(selectable, bool):
+        return JSONResponse(
+            status_code=400,
+            content={"error": {"message": "model_id (string) e selectable (bool) são obrigatórios"}},
+        )
+    try:
+        effective = model_catalog.set_selectable(model_id, selectable)
+    except KeyError:
+        return JSONResponse(
+            status_code=404,
+            content={"error": {"message": f"modelo não está no catálogo: {model_id}"}},
+        )
+    return JSONResponse(
+        content={
+            "status": "ok",
+            "model_id": model_id,
+            "selectable": effective,
+            "selectable_models": len(model_catalog.selectable_model_ids()),
+        }
+    )
+
+
+@app.post("/admin/models/cooldown/clear")
+async def admin_clear_model_cooldown(payload: dict[str, Any] | None = None) -> dict:
+    """Limpa o cooldown de um modelo (body {"model_id": ...}) ou de todos
+    (sem body/model_id) — botão do painel."""
+    model_id = (payload or {}).get("model_id") or None
+    cleared = model_catalog.clear_cooldown(model_id)
+    return {"status": "ok", "cleared": cleared, "model_id": model_id}
+
+
+_PANEL_HTML_PATH = Path(__file__).with_name("panel.html")
+
+
+@app.get("/admin", response_class=HTMLResponse)
+async def admin_panel() -> HTMLResponse:
+    """Painel web simples do pool de modelos (página estática em
+    app/panel.html; dados via /admin/models)."""
+    return HTMLResponse(_PANEL_HTML_PATH.read_text(encoding="utf-8"))
 
 
 @app.post("/admin/models/refresh")

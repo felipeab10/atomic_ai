@@ -59,26 +59,39 @@ def normalize_models(raw: Any) -> list[dict[str, Any]]:
 
 class ModelCatalog:
     """Catálogo de modelos do provider: baixa GET /v1/models, persiste em
-    JSON local (MODELS_CATALOG_PATH) e sorteia modelos free para as folhas
-    do pipeline decompose quando RANDOM_FREE_SUBTASK_MODELS está ligado.
+    JSON local (MODELS_CATALOG_PATH) e sorteia modelos do pool habilitado
+    para as folhas do pipeline decompose quando
+    RANDOM_FREE_SUBTASK_MODELS está ligado.
 
     Em memória depois da primeira leitura — pick_free_model() não faz I/O
     por folha. Falha de rede/corrupção nunca derruba o proxy: vale o que
     já estiver em disco/memória, e sem nada o caller usa o UPSTREAM_MODEL.
 
-    Cooldown em memória (reinicia com o processo): modelo free que falhou
-    numa folha (erro/timeout/stream vazio) fica inelegível para o sorteio
-    por MODEL_COOLDOWN_SECONDS (default 600s). Sucesso posterior do mesmo
-    modelo limpa a entrada. Não afeta modelo já vinculado ao NodeState de
-    uma folha em curso — só o sorteio de folhas novas/fallbacks.
+    Cooldown em memória (reinicia com o processo): modelo sorteado que
+    falhou numa folha (erro/timeout/stream vazio) fica inelegível para o
+    sorteio por MODEL_COOLDOWN_SECONDS (default 600s). Sucesso posterior
+    do mesmo modelo limpa a entrada. Não afeta modelo já vinculado ao
+    NodeState de uma folha em curso — só o sorteio de folhas
+    novas/fallbacks.
+
+    Pool de sorteio (painel /admin): por padrão qualquer modelo do
+    catálogo pode ser sorteado (sem regra de "free" no id — a flag
+    RANDOM_FREE_SUBTASK_MODELS é só o nome legado do recurso); o usuário
+    desliga modelos em MODEL_SELECTION_PATH ({"disabled": [...]}) e eles
+    saem do pool até serem religados.
     """
 
-    def __init__(self, path: Optional[str | Path] = None) -> None:
+    def __init__(
+        self, path: Optional[str | Path] = None, selection_path: Optional[str | Path] = None
+    ) -> None:
         self._path = Path(path or settings.models_catalog_path)
+        self._selection_path = Path(selection_path or settings.model_selection_path)
         self._models: list[dict[str, Any]] = []
         self._fetched_at: Optional[float] = None
         self._loaded = False
         self._cooldown_until: dict[str, float] = {}
+        self._disabled: set[str] = set()
+        self._selection_loaded = False
 
     @property
     def path(self) -> Path:
@@ -95,6 +108,74 @@ class ModelCatalog:
     @property
     def free_model_ids(self) -> list[str]:
         return [m["id"] for m in self._models if m.get("free")]
+
+    def ensure_loaded(self) -> None:
+        if not self._loaded:
+            self.load_from_disk()
+
+    # ------------------------------------------------------------------
+    # Pool de sorteio (modelos desligados no painel /admin)
+    # ------------------------------------------------------------------
+
+    @property
+    def selection_path(self) -> Path:
+        return self._selection_path
+
+    def _ensure_selection_loaded(self) -> None:
+        if self._selection_loaded:
+            return
+        self._selection_loaded = True
+        try:
+            payload = json.loads(self._selection_path.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            return
+        except (OSError, json.JSONDecodeError):
+            logger.warning(
+                "model_selection: erro ao ler %s usando pool padrão", self._selection_path, exc_info=True
+            )
+            return
+        disabled = payload.get("disabled") if isinstance(payload, dict) else None
+        if isinstance(disabled, list):
+            self._disabled = {m for m in disabled if isinstance(m, str)}
+
+    def _save_selection(self) -> None:
+        payload = {"disabled": sorted(self._disabled)}
+        try:
+            tmp_path = self._selection_path.with_suffix(self._selection_path.suffix + ".tmp")
+            tmp_path.write_text(json.dumps(payload, ensure_ascii=False, indent=1), encoding="utf-8")
+            tmp_path.replace(self._selection_path)
+        except OSError:
+            logger.warning("model_selection: erro ao gravar %s", self._selection_path, exc_info=True)
+
+    @property
+    def disabled_model_ids(self) -> list[str]:
+        self._ensure_selection_loaded()
+        return sorted(self._disabled)
+
+    def is_selectable(self, model_id: str) -> bool:
+        """No pool de sorteio? (padrão: todo modelo do catálogo; desligado
+        no painel sai)."""
+        self._ensure_selection_loaded()
+        return model_id not in self._disabled
+
+    def set_selectable(self, model_id: str, selectable: bool) -> bool:
+        """Liga/desliga um modelo do catálogo no pool de sorteio e persiste.
+        Levanta KeyError se o modelo não está no catálogo."""
+        self.ensure_loaded()
+        if model_id not in {m["id"] for m in self._models}:
+            raise KeyError(model_id)
+        self._ensure_selection_loaded()
+        if selectable:
+            self._disabled.discard(model_id)
+        else:
+            self._disabled.add(model_id)
+        self._save_selection()
+        return self.is_selectable(model_id)
+
+    def selectable_model_ids(self) -> list[str]:
+        self.ensure_loaded()
+        self._ensure_selection_loaded()
+        return [m["id"] for m in self._models if m["id"] not in self._disabled]
 
     def is_stale(self, ttl_seconds: Optional[float] = None) -> bool:
         ttl = settings.models_catalog_ttl_seconds if ttl_seconds is None else ttl_seconds
@@ -222,12 +303,37 @@ class ModelCatalog:
     def cooling_model_ids(self, *, now: Optional[float] = None) -> list[str]:
         return [mid for mid in list(self._cooldown_until) if self.is_cooling_down(mid, now=now)]
 
+    def cooldown_remaining(self, model_id: str, *, now: Optional[float] = None) -> float:
+        expiry = self._cooldown_until.get(model_id)
+        if expiry is None:
+            return 0.0
+        remaining = expiry - (time.time() if now is None else now)
+        if remaining <= 0:
+            del self._cooldown_until[model_id]
+            return 0.0
+        return remaining
+
+    def clear_cooldown(self, model_id: Optional[str] = None) -> int:
+        """Limpa o cooldown de um modelo (ou de todos). Retorna quantos
+        foram limpos (botão do painel)."""
+        if model_id:
+            return 1 if self._cooldown_until.pop(model_id, None) is not None else 0
+        cleared = len(self._cooldown_until)
+        self._cooldown_until.clear()
+        return cleared
+
     def pick_free_model(
         self, rng: Optional[random.Random] = None, *, now: Optional[float] = None
     ) -> Optional[str]:
-        if not self._loaded:
-            self.load_from_disk()
-        ids = [mid for mid in self.free_model_ids if not self.is_cooling_down(mid, now=now)]
+        """Sorteia um modelo do pool habilitado (qualquer modelo do
+        catálogo que não esteja desligado no painel), excluindo quem
+        está em cooldown. Nome legado da época em que o pool era só
+        modelos "free" pelo id. None se o pool elegível esvaziar."""
+        ids = [
+            mid
+            for mid in self.selectable_model_ids()
+            if not self.is_cooling_down(mid, now=now)
+        ]
         if not ids:
             return None
         return (rng or random).choice(ids)

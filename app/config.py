@@ -73,6 +73,12 @@ class Settings(BaseSettings):
     # que expire. En memoria (se reinicia con el proceso). 0 = sin cooldown.
     model_cooldown_seconds: float = 600.0
     models_catalog_path: str = "models_catalog.json"
+    # Pool de sorteio gerenciável pelo painel web (/admin): JSON com
+    # {"disabled": [...]} — modelos desligados fora do sorteio das folhas.
+    # Sem regra de "free": por padrão TODOS os modelos do catálogo estão
+    # no pool; o painel desliga os que não devem ser sorteados. Persistido
+    # separado do catálogo para um refresh não apagar as escolhas.
+    model_selection_path: str = "model_selection.json"
     models_catalog_ttl_seconds: float = 86400.0
 
     proxy_host: str = "127.0.0.1"
