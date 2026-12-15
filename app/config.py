@@ -18,7 +18,11 @@ class Settings(BaseSettings):
     # segundos "pensando" sin límite antes de responder. Ajustable vía .env
     # (DECOMPOSITION_MAX_TOKENS). reasoning_effort queda vacío por defecto
     # (= no se envía): no todos los proveedores aceptan ese parámetro.
-    decomposition_max_tokens: int = 512
+    # 2048 (era 512): el reasoning_content cuenta en el mismo completion cap
+    # — con contexto grande (prompt ~13k tokens) el planner gastaba los 512
+    # pensando y se cortaba (finish_reason=length, JSON vacío/truncado ->
+    # fallback a un solo nodo; visto en logs reales, 2026-12-15).
+    decomposition_max_tokens: int = 2048
     decomposition_reasoning_effort: str = ""
 
     # La Fase 1 solo clasifica (no ejecuta): por defecto NO recibe el

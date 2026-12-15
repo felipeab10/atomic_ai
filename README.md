@@ -113,6 +113,7 @@ Variables de entorno disponibles en `.env`:
 | `MAX_TOOL_ROUNDS_PER_PHASE` | Límite de rondas de `tool_calls` por fase | `25` |
 | `MAX_DAG_NODES` | Máximo de nodos del DAG que emite el planner en modo decompose | `8` |
 | `MAX_LEAF_CONCURRENCY` | Hojas simultáneas por nivel del DAG (sin tools) | `4` |
+| `DECOMPOSITION_MAX_TOKENS` | Techo de tokens de la llamada al planner DAG (incluye el `reasoning_content` del modelo) | `2048` |
 | `DECOMPOSITION_INCLUDE_CALLER_SYSTEM` | Si la Fase 1 (planner DAG) recibe el `caller_system` completo del cliente | `false` |
 | `VERIFY_NODES` | Si cada nodo se verifica contra su criterio de aceptación tras ejecutarse | `true` |
 | `MAX_NODE_REPAIRS` | Reparaciones por nodo cuando la verificación falla | `1` |

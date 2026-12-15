@@ -93,13 +93,14 @@ class UpstreamClient:
 
         data = resp.json()
         usage = data.get("usage") or {}
+        choices = data.get("choices") or []
         logger.info(
             "upstream_complete model=%s duration_ms=%.0f payload_chars=%d max_tokens=%s "
-            "prompt_tokens=%s completion_tokens=%s",
+            "prompt_tokens=%s completion_tokens=%s finish_reason=%s",
             model, duration_ms, payload_chars, payload.get("max_tokens"),
             usage.get("prompt_tokens"), usage.get("completion_tokens"),
+            choices[0].get("finish_reason") if choices else None,
         )
-        choices = data.get("choices") or []
         if not choices:
             raise UpstreamError(f"Upstream returned no choices: {data}")
         choice = choices[0]
