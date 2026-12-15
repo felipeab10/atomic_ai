@@ -12,7 +12,7 @@ from typing import Any, Literal, Optional
 from . import prompts
 from .config import settings
 from .content import build_multimodal_content
-from .upstream import UpstreamClient
+from .upstream import UpstreamClient, UpstreamError
 
 logger = logging.getLogger("atomic.engine")
 
@@ -406,22 +406,41 @@ class AtomicDecompositionEngine:
         passam por aqui: seguem sempre no modelo padrão."""
         if state.model:
             return state.model
-        chosen: Optional[str] = None
-        if settings.random_free_subtask_models:
-            try:
-                if self._model_selector is not None:
-                    chosen = self._model_selector()
-                else:
-                    from .catalog import model_catalog
-
-                    chosen = model_catalog.pick_free_model()
-            except Exception:  # noqa: BLE001 - folha nunca morre por sorteio
-                logger.warning("leaf_model_pick_failed node=%s", state.node_id, exc_info=True)
-                chosen = None
-        state.model = chosen or self._model
+        state.model = self._pick_random_model() or self._model
         if state.model != self._model:
             logger.info("leaf_model_random node=%s model=%s", state.node_id, state.model)
         return state.model
+
+    def _pick_random_model(self, node_id: str = "") -> Optional[str]:
+        """Un sorteo libre (sin cachear en NodeState): lo usa la resolución
+        inicial de la hoja y los intentos de fallback. None si la flag está
+        apagada o no hay modelo free disponible."""
+        if not settings.random_free_subtask_models:
+            return None
+        try:
+            if self._model_selector is not None:
+                return self._model_selector()
+            from .catalog import model_catalog
+
+            return model_catalog.pick_free_model()
+        except Exception:  # noqa: BLE001 - folha nunca morre por sorteio
+            logger.warning("leaf_model_pick_failed node=%s", node_id, exc_info=True)
+            return None
+
+    def _fallback_candidate(
+        self, state: NodeState, current: str, tried: list[str], extra_free_tried: bool
+    ) -> Optional[str]:
+        """Siguiente modelo a intentar tras una falla de hoja (perezoso: el
+        sorteo extra solo ocurre si el modelo atual realmente falló): un
+        free nuevo al azar la primera vez; el modelo padrão al final.
+        None si ya se intentó todo."""
+        if not extra_free_tried and settings.random_free_subtask_models:
+            candidate = self._pick_random_model(state.node_id)
+            if candidate and candidate != current and candidate not in tried:
+                return candidate
+        if self._model != current and self._model not in tried:
+            return self._model
+        return None
 
     def _sync_legacy_pending(self) -> None:
         """Refleja en los campos pending_* legados el primer nodo pausado
@@ -827,14 +846,79 @@ class AtomicDecompositionEngine:
                 leaf_model = self._resolve_leaf_model(state)
                 system, user_text = self._leaf_phase_inputs(leaf)
                 label = f"leaf:{leaf.node_id or self._leaf_index(leaf)}"
-                events, result_text, pending = await self._run_attempt(
-                    system,
-                    user_text,
-                    extra_messages=list(state.conversation) or None,
-                    label=label,
-                    tool_round_count=state.tool_round_count,
-                    model=leaf_model,
+                # Fallback por modelo de hoja: si el modelo sorteado falla
+                # (error/timeout del upstream o stream vacío — los free lo
+                # hacen seguido: 503, timeouts, streams en 0 chunks), se
+                # reintenta la MISMA hoja con el siguiente de la lista
+                # (otro free, al final el modelo padrão) en vez de tumbar el
+                # run o descargar el problema en el retry del cliente.
+                # state.model sigue al modelo que efectivamente respondió,
+                # así un pause de tools en este intento se reanuda con él.
+                events: list[Event] = []
+                result_text: Optional[str] = None
+                pending: Optional[dict[str, Any]] = None
+                tried_models: list[str] = []
+                current_model = leaf_model
+                extra_free_tried = False
+                fallbacks_left = (
+                    max(0, settings.random_free_fallback_attempts)
+                    if current_model != self._model
+                    else 0
                 )
+                failure_count = 0
+                while True:
+                    state.model = current_model
+                    try:
+                        ev, res, pend = await self._run_attempt(
+                            system,
+                            user_text,
+                            extra_messages=list(state.conversation) or None,
+                            label=label,
+                            tool_round_count=state.tool_round_count,
+                            model=current_model,
+                        )
+                    except UpstreamError:
+                        if fallbacks_left <= 0:
+                            raise
+                        nxt = self._fallback_candidate(
+                            state, current_model, tried_models, extra_free_tried
+                        )
+                        extra_free_tried = True
+                        if nxt is None:
+                            raise
+                        failure_count += 1
+                        logger.info(
+                            "leaf_model_fallback node=%s from=%s to=%s reason=error attempt=%d",
+                            self._node_key(leaf), current_model, nxt, failure_count,
+                        )
+                        tried_models.append(current_model)
+                        current_model = nxt
+                        leaf_model = nxt
+                        fallbacks_left -= 1
+                        continue
+                    if pend is None and res is not None and not res.strip():
+                        nxt = (
+                            self._fallback_candidate(
+                                state, current_model, tried_models, extra_free_tried
+                            )
+                            if fallbacks_left > 0
+                            else None
+                        )
+                        extra_free_tried = True
+                        if nxt is not None:
+                            failure_count += 1
+                            logger.info(
+                                "leaf_model_fallback node=%s from=%s to=%s reason=empty attempt=%d",
+                                self._node_key(leaf), current_model, nxt, failure_count,
+                            )
+                            tried_models.append(current_model)
+                            current_model = nxt
+                            leaf_model = nxt
+                            fallbacks_left -= 1
+                            continue
+                    events, result_text, pending = ev, res, pend
+                    leaf_model = current_model
+                    break
 
                 # Etapa 4: verificar contra el acceptance y reparar SOLO
                 # este nodo si no cumple. Se salta sin acceptance, con
@@ -887,14 +971,35 @@ class AtomicDecompositionEngine:
                         + "Produce una versión corregida y completa de la respuesta para esta "
                         + "tarea, sin repetir el error señalado.\n</reparo>"
                     )
-                    repair_events, repair_result, repair_pending = await self._run_attempt(
-                        system,
-                        repair_user,
-                        extra_messages=None,
-                        label=label,
-                        tool_round_count=state.tool_round_count,
-                        model=leaf_model,
-                    )
+                    try:
+                        repair_events, repair_result, repair_pending = await self._run_attempt(
+                            system,
+                            repair_user,
+                            extra_messages=None,
+                            label=label,
+                            tool_round_count=state.tool_round_count,
+                            model=leaf_model,
+                        )
+                    except UpstreamError:
+                        # El reparo nunca corre en un modelo que ya falló:
+                        # si venía de un free sorteado, un intento en el
+                        # modelo padrão antes de rendirse.
+                        if leaf_model == self._model:
+                            raise
+                        logger.info(
+                            "leaf_model_fallback node=%s from=%s to=%s reason=repair_error",
+                            self._node_key(leaf), leaf_model, self._model,
+                        )
+                        state.model = self._model
+                        leaf_model = self._model
+                        repair_events, repair_result, repair_pending = await self._run_attempt(
+                            system,
+                            repair_user,
+                            extra_messages=None,
+                            label=label,
+                            tool_round_count=state.tool_round_count,
+                            model=leaf_model,
+                        )
                     events.extend(repair_events)
                     if repair_pending is not None:
                         pending = repair_pending

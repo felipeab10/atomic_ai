@@ -35,6 +35,7 @@ class FakeUpstream:
         self,
         pieces: Optional[list[str]] = None,
         tool_calls: Optional[list[dict[str, Any]]] = None,
+        error_status: Optional[int] = None,
     ) -> None:
         """Programa una respuesta streaming (ejecución atómica / síntesis).
 
@@ -43,7 +44,9 @@ class FakeUpstream:
         se emiten como deltas de tool_calls troceados por índice, y el stream
         termina con finish_reason="tool_calls" en vez de "stop".
         """
-        self.queue.append({"kind": "stream", "pieces": pieces or [], "tool_calls": tool_calls})
+        self.queue.append(
+            {"kind": "stream", "pieces": pieces or [], "tool_calls": tool_calls, "error_status": error_status}
+        )
 
     def _pop(self, kind: str) -> dict[str, Any]:
         # Roteia por tipo de request (streaming -> próximo item "stream",
@@ -64,6 +67,9 @@ class FakeUpstream:
         payload = json.loads(request.content)
         self.received.append(payload)
         programmed = self._pop("stream" if payload.get("stream") else "completion")
+
+        if programmed.get("error_status"):
+            return httpx.Response(programmed["error_status"], text="upstream unavailable")
 
         if payload.get("stream"):
             body = self._build_sse_body(programmed)

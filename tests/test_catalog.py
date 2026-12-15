@@ -230,6 +230,63 @@ async def test_sorteo_sin_resultado_cae_al_modelo_padrao(fake_upstream, monkeypa
     assert fake_upstream.received[1]["model"] == "test-model"
 
 
+async def test_fallback_a_otro_free_cuando_el_primero_devuelve_vacio(fake_upstream, monkeypatch):
+    monkeypatch.setattr(settings, "random_free_subtask_models", True)
+    picks = iter(["free/vacio", "free/bueno"])
+
+    fake_upstream.queue_completion(content='{"atomic": true, "subtasks": []}')
+    fake_upstream.queue_stream(pieces=[])  # stream vacío: el fallback clásico de pool free
+    fake_upstream.queue_stream(pieces=["resultado del segundo modelo"])
+
+    engine = _engine(fake_upstream, selector=lambda: next(picks))
+    events = [e async for e in engine.run()]
+
+    content_text = "".join(p for k, p in events if k == "content")
+    assert content_text == "resultado del segundo modelo"
+    leaf_calls = [r for r in fake_upstream.received if r.get("stream")]
+    assert [c["model"] for c in leaf_calls] == ["free/vacio", "free/bueno"]
+    # El NodeState queda con el modelo que efectivamente respondió.
+    assert engine.node_states["n1"].model == "free/bueno"
+    assert "(model: free/bueno)" in "".join(p for k, p in events if k == "reasoning")
+
+
+async def test_fallback_al_modelo_padrao_tras_error_y_vacio(fake_upstream, monkeypatch):
+    monkeypatch.setattr(settings, "random_free_subtask_models", True)
+    picks = iter(["free/503", "free/vacio"])
+
+    fake_upstream.queue_completion(content='{"atomic": true, "subtasks": []}')
+    fake_upstream.queue_stream(error_status=503)
+    fake_upstream.queue_stream(pieces=[])
+    fake_upstream.queue_stream(pieces=["resultado del modelo padrão"])
+
+    engine = _engine(fake_upstream, selector=lambda: next(picks))
+    events = [e async for e in engine.run()]
+
+    content_text = "".join(p for k, p in events if k == "content")
+    assert content_text == "resultado del modelo padrão"
+    leaf_calls = [r for r in fake_upstream.received if r.get("stream")]
+    assert [c["model"] for c in leaf_calls] == ["free/503", "free/vacio", "test-model"]
+    assert engine.node_states["n1"].model == "test-model"
+
+
+async def test_sin_flag_no_hay_fallback_ante_vacio(fake_upstream, monkeypatch):
+    monkeypatch.setattr(settings, "random_free_subtask_models", False)
+    fake_upstream.queue_completion(content='{"atomic": true, "subtasks": []}')
+    fake_upstream.queue_stream(pieces=[])
+    # Vacío en el modelo padrão: camino de siempre (una sola llamada a la hoja).
+    fake_upstream.queue_stream(pieces=["síntesis de respaldo"])
+
+    engine = _engine(fake_upstream, selector=lambda: "free/no-usar")
+    events = [e async for e in engine.run()]
+
+    content_text = "".join(p for k, p in events if k == "content")
+    assert content_text == "síntesis de respaldo"
+    # Sin flag: 1 intento de hoja (vacío) + síntesis de respaldo, ambos en
+    # el modelo padrão — ningún reintento con otro modelo.
+    leaf_calls = [r for r in fake_upstream.received if r.get("stream")]
+    assert [c["model"] for c in leaf_calls] == ["test-model", "test-model"]
+
+
 async def test_reasoning_en_ingles_y_muestra_el_modelo_de_la_subtarea(fake_upstream, monkeypatch):
     monkeypatch.setattr(settings, "random_free_subtask_models", True)
     fake_upstream.queue_completion(content='{"atomic": true, "subtasks": []}')

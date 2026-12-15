@@ -1,6 +1,10 @@
 import logging
 
-from app.upstream import UpstreamClient
+import httpx
+import pytest
+import respx
+
+from app.upstream import UpstreamClient, UpstreamError
 
 
 async def test_fake_upstream_completion_roundtrip(fake_upstream):
@@ -72,3 +76,23 @@ async def test_complete_and_stream_log_timing(fake_upstream, caplog):
     assert "upstream_stream model=test-model duration_ms=" in caplog.text
     assert "ttft_ms=" in caplog.text
     assert "chunks=" in caplog.text
+
+
+async def test_timeouts_become_upstream_error():
+    # Modelos free lentos estallaban el timeout de 120s y httpx.ReadTimeout
+    # se filtraba como traceback 500; ahora es UpstreamError uniforme (lo
+    # atrapan el fallback de hoja y el handler SSE/502 de main).
+    with respx.mock(base_url="http://fake-upstream.test", assert_all_called=False) as router:
+        router.post("/v1/chat/completions").mock(side_effect=httpx.ReadTimeout("slow free model"))
+        client = UpstreamClient()
+
+        with pytest.raises(UpstreamError):
+            await client.complete(
+                [{"role": "user", "content": "u"}], model="test-model"
+            )
+
+        with pytest.raises(UpstreamError):
+            async for _ in client.stream_raw(
+                [{"role": "user", "content": "u"}], model="test-model"
+            ):
+                pass

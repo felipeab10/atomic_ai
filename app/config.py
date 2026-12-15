@@ -63,6 +63,11 @@ class Settings(BaseSettings):
     # direct seguem sempre no upstream_model. Sem catálogo (ou sem modelo
     # free), a folha cai de volta para o upstream_model.
     random_free_subtask_models: bool = False
+    # Intentos extra por hoja cuando el modelo sorteado falla (error/timeout
+    # o stream vacío): primero otro modelo free al azar, al final el
+    # upstream_model. 0 = sin fallback (el error/empty sigue el camino de
+    # siempre: error al cliente o síntesis fallback).
+    random_free_fallback_attempts: int = 2
     models_catalog_path: str = "models_catalog.json"
     models_catalog_ttl_seconds: float = 86400.0
 

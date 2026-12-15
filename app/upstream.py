@@ -77,12 +77,18 @@ class UpstreamClient:
 
         payload_chars = len(json.dumps(payload, default=str))
         started = time.perf_counter()
-        async with httpx.AsyncClient(timeout=settings.request_timeout_seconds) as client:
-            resp = await client.post(
-                f"{self._base_url}/v1/chat/completions",
-                headers=self._headers(),
-                json=payload,
-            )
+        try:
+            async with httpx.AsyncClient(timeout=settings.request_timeout_seconds) as client:
+                resp = await client.post(
+                    f"{self._base_url}/v1/chat/completions",
+                    headers=self._headers(),
+                    json=payload,
+                )
+        except httpx.HTTPError as exc:
+            # Timeout/conexión: UpstreamError uniforme para que main responda
+            # 502/SSE gracioso en vez de filtrar un traceback 500 (visto en
+            # logs reales con modelos free que tardan >120s, 2026-12-15).
+            raise UpstreamError(f"Upstream request failed model={model}: {exc}") from exc
         duration_ms = (time.perf_counter() - started) * 1000
         if resp.status_code >= 400:
             logger.warning(
@@ -114,11 +120,14 @@ class UpstreamClient:
         para alimentar o catálogo local persistido (app/catalog.py) — nunca
         para servir /v1/models do proxy, que continua listando os modelos
         virtuais de pipeline."""
-        async with httpx.AsyncClient(timeout=settings.request_timeout_seconds) as client:
-            resp = await client.get(
-                f"{self._base_url}/v1/models",
-                headers=self._headers(),
-            )
+        try:
+            async with httpx.AsyncClient(timeout=settings.request_timeout_seconds) as client:
+                resp = await client.get(
+                    f"{self._base_url}/v1/models",
+                    headers=self._headers(),
+                )
+        except httpx.HTTPError as exc:
+            raise UpstreamError(f"Upstream request failed listing models: {exc}") from exc
         if resp.status_code >= 400:
             raise UpstreamError(f"Upstream error {resp.status_code}: {resp.text}")
         data = resp.json()
@@ -129,6 +138,28 @@ class UpstreamClient:
         return [m for m in models if isinstance(m, dict)]
 
     async def _stream_raw_chunks(
+        self,
+        messages: list[dict[str, Any]],
+        model: str,
+        json_mode: bool = False,
+        tools: Optional[list[dict[str, Any]]] = None,
+        tool_choice: Optional[Any] = None,
+        max_tokens: Optional[int] = None,
+        temperature: Optional[float] = None,
+        parallel_tool_calls: Optional[bool] = None,
+    ) -> AsyncIterator[dict[str, Any]]:
+        # Timeout/conexión durante el stream -> UpstreamError (ver complete_raw).
+        try:
+            async for choice in self._stream_raw_chunks_inner(
+                messages, model, json_mode=json_mode, tools=tools,
+                tool_choice=tool_choice, max_tokens=max_tokens,
+                temperature=temperature, parallel_tool_calls=parallel_tool_calls,
+            ):
+                yield choice
+        except httpx.HTTPError as exc:
+            raise UpstreamError(f"Upstream request failed model={model}: {exc}") from exc
+
+    async def _stream_raw_chunks_inner(
         self,
         messages: list[dict[str, Any]],
         model: str,

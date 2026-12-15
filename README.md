@@ -119,6 +119,7 @@ Variables de entorno disponibles en `.env`:
 | `MAX_NODE_REPAIRS` | Reparaciones por nodo cuando la verificación falla | `1` |
 | `VERIFIER_MAX_TOKENS` | Techo de tokens del veredicto del verificador | `512` |
 | `RANDOM_FREE_SUBTASK_MODELS` | Si cada hoja del pipeline decompose sorteia al azar un modelo `free` del catálogo del provider (el planner, el verificador, la síntesis y el modo direct siguen en `UPSTREAM_MODEL`; sin catálogo, la hoja cae al `UPSTREAM_MODEL`) | `false` |
+| `RANDOM_FREE_FALLBACK_ATTEMPTS` | Intentos extra por hoja cuando el modelo sorteado falla (error/timeout o stream vacío): otro free al azar y al final el `UPSTREAM_MODEL` (log `leaf_model_fallback`) | `2` |
 | `MODELS_CATALOG_PATH` | Ruta del JSON donde se persiste el catálogo (`GET /v1/models` del upstream, con pricing/contexto para criterios futuros) | `models_catalog.json` |
 | `MODELS_CATALOG_TTL_SECONDS` | Antigüedad máxima del catálogo persistido antes de refrescar desde el provider en el startup | `86400` |
 | `PROXY_HOST` / `PROXY_PORT` | Dirección donde escucha el proxy | `127.0.0.1:8000` |
