@@ -427,6 +427,31 @@ class AtomicDecompositionEngine:
             logger.warning("leaf_model_pick_failed node=%s", node_id, exc_info=True)
             return None
 
+    def _mark_model_cooldown(self, model_id: str) -> None:
+        """Registra la falla de un modelo de hoja en el catálogo: queda
+        inelegible para sorteos nuevos por MODEL_COOLDOWN_SECONDS. Solo
+        aplica a modelos sorteados (el padrão nunca entra al sorteo).
+        Nunca rompe la hoja."""
+        if not model_id or model_id == self._model:
+            return
+        try:
+            from .catalog import model_catalog
+
+            model_catalog.record_failure(model_id)
+        except Exception:  # noqa: BLE001 - telemetría nunca tumba una hoja
+            logger.warning("model_cooldown_mark_failed model=%s", model_id, exc_info=True)
+
+    def _clear_model_cooldown(self, model_id: str) -> None:
+        """Un intento exitoso perdona fallas previas del mismo modelo."""
+        if not model_id or model_id == self._model:
+            return
+        try:
+            from .catalog import model_catalog
+
+            model_catalog.record_success(model_id)
+        except Exception:  # noqa: BLE001
+            logger.warning("model_cooldown_clear_failed model=%s", model_id, exc_info=True)
+
     def _fallback_candidate(
         self, state: NodeState, current: str, tried: list[str], extra_free_tried: bool
     ) -> Optional[str]:
@@ -878,6 +903,7 @@ class AtomicDecompositionEngine:
                             model=current_model,
                         )
                     except UpstreamError:
+                        self._mark_model_cooldown(current_model)
                         if fallbacks_left <= 0:
                             raise
                         nxt = self._fallback_candidate(
@@ -897,6 +923,7 @@ class AtomicDecompositionEngine:
                         fallbacks_left -= 1
                         continue
                     if pend is None and res is not None and not res.strip():
+                        self._mark_model_cooldown(current_model)
                         nxt = (
                             self._fallback_candidate(
                                 state, current_model, tried_models, extra_free_tried
@@ -916,6 +943,7 @@ class AtomicDecompositionEngine:
                             leaf_model = nxt
                             fallbacks_left -= 1
                             continue
+                    self._clear_model_cooldown(current_model)
                     events, result_text, pending = ev, res, pend
                     leaf_model = current_model
                     break
@@ -984,6 +1012,7 @@ class AtomicDecompositionEngine:
                         # El reparo nunca corre en un modelo que ya falló:
                         # si venía de un free sorteado, un intento en el
                         # modelo padrão antes de rendirse.
+                        self._mark_model_cooldown(leaf_model)
                         if leaf_model == self._model:
                             raise
                         logger.info(
@@ -1000,6 +1029,7 @@ class AtomicDecompositionEngine:
                             tool_round_count=state.tool_round_count,
                             model=leaf_model,
                         )
+                    self._clear_model_cooldown(leaf_model)
                     events.extend(repair_events)
                     if repair_pending is not None:
                         pending = repair_pending

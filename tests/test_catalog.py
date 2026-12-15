@@ -3,7 +3,7 @@ import random
 
 import pytest
 
-from app.catalog import ModelCatalog, is_free_model, normalize_models
+from app.catalog import ModelCatalog, is_free_model, model_catalog, normalize_models
 from app.config import settings
 from app.engine import AtomicDecompositionEngine, GoalContext
 from app.upstream import UpstreamClient
@@ -99,6 +99,50 @@ def test_pick_free_model_solo_free_y_determinista_con_rng_semilla(tmp_path):
 def test_pick_free_model_sin_catalogo_devuelve_none(tmp_path):
     catalog = ModelCatalog(tmp_path / "missing.json")
     assert catalog.pick_free_model() is None
+
+
+def test_cooldown_excluye_al_modelo_que_fallo_del_sorteo(tmp_path):
+    catalog = ModelCatalog(tmp_path / "c.json")
+    catalog.replace(RAW_MODELS)
+    catalog.record_failure("prov/model-free-a", seconds=600, now=1000.0)
+
+    assert catalog.is_cooling_down("prov/model-free-a", now=1001.0)
+    assert catalog.cooling_model_ids(now=1001.0) == ["prov/model-free-a"]
+    rng = random.Random(42)
+    picks = {catalog.pick_free_model(rng, now=1001.0) for _ in range(20)}
+    assert picks == {"prov/model-free-b"}
+
+
+def test_cooldown_expira_y_el_modelo_vuelve_al_sorteo(tmp_path):
+    catalog = ModelCatalog(tmp_path / "c.json")
+    catalog.replace(RAW_MODELS)
+    catalog.record_failure("prov/model-free-a", seconds=600, now=1000.0)
+
+    # En el límite exacto ya expiró.
+    assert not catalog.is_cooling_down("prov/model-free-a", now=1600.0)
+    rng = random.Random(42)
+    picks = {catalog.pick_free_model(rng, now=1600.0) for _ in range(20)}
+    assert picks == {"prov/model-free-a", "prov/model-free-b"}
+
+
+def test_cooldown_todos_enfriados_devuelve_none_y_sucess_limpa(tmp_path):
+    catalog = ModelCatalog(tmp_path / "c.json")
+    catalog.replace(RAW_MODELS)
+    catalog.record_failure("prov/model-free-a", seconds=600, now=1000.0)
+    catalog.record_failure("prov/model-free-b", seconds=600, now=1000.0)
+    assert catalog.pick_free_model(now=1001.0) is None
+
+    catalog.record_success("prov/model-free-a")
+    assert not catalog.is_cooling_down("prov/model-free-a", now=1001.0)
+    assert catalog.pick_free_model(now=1001.0) == "prov/model-free-a"
+
+
+def test_cooldown_cero_desactiva(tmp_path, monkeypatch):
+    monkeypatch.setattr(settings, "model_cooldown_seconds", 0.0)
+    catalog = ModelCatalog(tmp_path / "c.json")
+    catalog.replace(RAW_MODELS)
+    catalog.record_failure("prov/model-free-a", now=1000.0)
+    assert not catalog.is_cooling_down("prov/model-free-a", now=1000.0)
 
 
 async def test_refresh_persiste_y_respeta_ttl(tmp_path, monkeypatch):
@@ -285,6 +329,29 @@ async def test_sin_flag_no_hay_fallback_ante_vacio(fake_upstream, monkeypatch):
     # el modelo padrão — ningún reintento con otro modelo.
     leaf_calls = [r for r in fake_upstream.received if r.get("stream")]
     assert [c["model"] for c in leaf_calls] == ["test-model", "test-model"]
+
+
+async def test_falla_de_hoja_mete_al_modelo_en_cooldown(fake_upstream, monkeypatch):
+    monkeypatch.setattr(settings, "random_free_subtask_models", True)
+    # Ids únicos: el cooldown vive en el singleton del proceso.
+    modelo_falla = "free/cooldown-falla-503"
+    modelo_ok = "free/cooldown-ok"
+    picks = iter([modelo_falla, modelo_ok])
+    try:
+        fake_upstream.queue_completion(content='{"atomic": true, "subtasks": []}')
+        fake_upstream.queue_stream(error_status=503)
+        fake_upstream.queue_stream(pieces=["resultado tras fallback"])
+
+        engine = _engine(fake_upstream, selector=lambda: next(picks))
+        events = [e async for e in engine.run()]
+
+        assert "".join(p for k, p in events if k == "content") == "resultado tras fallback"
+        # El que dio 503 quedó en cooldown; el que respondió, no.
+        assert model_catalog.is_cooling_down(modelo_falla)
+        assert not model_catalog.is_cooling_down(modelo_ok)
+    finally:
+        model_catalog.record_success(modelo_falla)
+        model_catalog.record_success(modelo_ok)
 
 
 async def test_reasoning_en_ingles_y_muestra_el_modelo_de_la_subtarea(fake_upstream, monkeypatch):

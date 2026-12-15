@@ -65,6 +65,12 @@ class ModelCatalog:
     Em memória depois da primeira leitura — pick_free_model() não faz I/O
     por folha. Falha de rede/corrupção nunca derruba o proxy: vale o que
     já estiver em disco/memória, e sem nada o caller usa o UPSTREAM_MODEL.
+
+    Cooldown em memória (reinicia com o processo): modelo free que falhou
+    numa folha (erro/timeout/stream vazio) fica inelegível para o sorteio
+    por MODEL_COOLDOWN_SECONDS (default 600s). Sucesso posterior do mesmo
+    modelo limpa a entrada. Não afeta modelo já vinculado ao NodeState de
+    uma folha em curso — só o sorteio de folhas novas/fallbacks.
     """
 
     def __init__(self, path: Optional[str | Path] = None) -> None:
@@ -72,6 +78,7 @@ class ModelCatalog:
         self._models: list[dict[str, Any]] = []
         self._fetched_at: Optional[float] = None
         self._loaded = False
+        self._cooldown_until: dict[str, float] = {}
 
     @property
     def path(self) -> Path:
@@ -176,10 +183,51 @@ class ModelCatalog:
     # Seleção (v1: aleatória entre free; critérios entram aqui depois)
     # ------------------------------------------------------------------
 
-    def pick_free_model(self, rng: Optional[random.Random] = None) -> Optional[str]:
+    # ------------------------------------------------------------------
+    # Cooldown de modelos que falharam
+    # ------------------------------------------------------------------
+
+    def record_failure(
+        self,
+        model_id: Optional[str],
+        *,
+        seconds: Optional[float] = None,
+        now: Optional[float] = None,
+    ) -> None:
+        """Põe o modelo em cooldown: inelegível para pick_free_model até
+        expirar (default: settings.model_cooldown_seconds). 0 desliga."""
+        if not model_id:
+            return
+        secs = settings.model_cooldown_seconds if seconds is None else seconds
+        if secs <= 0:
+            return
+        expiry = (time.time() if now is None else now) + secs
+        self._cooldown_until[model_id] = expiry
+        logger.info("model_cooldown model=%s seconds=%.0f", model_id, secs)
+
+    def record_success(self, model_id: Optional[str]) -> None:
+        """Sucesso limpa o cooldown (o modelo voltou a responder)."""
+        if model_id:
+            self._cooldown_until.pop(model_id, None)
+
+    def is_cooling_down(self, model_id: str, *, now: Optional[float] = None) -> bool:
+        expiry = self._cooldown_until.get(model_id)
+        if expiry is None:
+            return False
+        if expiry <= (time.time() if now is None else now):
+            del self._cooldown_until[model_id]  # expirado: limpa preguiçosamente
+            return False
+        return True
+
+    def cooling_model_ids(self, *, now: Optional[float] = None) -> list[str]:
+        return [mid for mid in list(self._cooldown_until) if self.is_cooling_down(mid, now=now)]
+
+    def pick_free_model(
+        self, rng: Optional[random.Random] = None, *, now: Optional[float] = None
+    ) -> Optional[str]:
         if not self._loaded:
             self.load_from_disk()
-        ids = self.free_model_ids
+        ids = [mid for mid in self.free_model_ids if not self.is_cooling_down(mid, now=now)]
         if not ids:
             return None
         return (rng or random).choice(ids)

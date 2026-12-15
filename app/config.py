@@ -68,6 +68,10 @@ class Settings(BaseSettings):
     # upstream_model. 0 = sin fallback (el error/empty sigue el camino de
     # siempre: error al cliente o síntesis fallback).
     random_free_fallback_attempts: int = 2
+    # Cooldown (segundos) de un modelo free que falló en una hoja (error/
+    # timeout o stream vacío): pick_free_model lo excluye del sorteo hasta
+    # que expire. En memoria (se reinicia con el proceso). 0 = sin cooldown.
+    model_cooldown_seconds: float = 600.0
     models_catalog_path: str = "models_catalog.json"
     models_catalog_ttl_seconds: float = 86400.0
 
