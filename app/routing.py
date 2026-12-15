@@ -52,6 +52,58 @@ def _last_user_text(messages: list[ChatMessage]) -> str:
     return ""
 
 
+def _normalize_text(text: str) -> str:
+    """Minúsculas y espacios colapsados, para comparar frases largas del
+    prompt sin importar saltos de línea ni formato."""
+    return " ".join(text.lower().split())
+
+
+# Firmas del pedido de compaction de OpenCode (verificado en el binario
+# instalado v2.4.2, `SessionCompaction`): la compactación llega como última
+# mensaje de usuario con una de estas frases de apertura, seguida del
+# template de resumen estructurado (## Objective / ## Requirements / ...).
+# El nudge es el reintento cuando la respuesta anterior no rellenó el
+# template. Las variantes legacy cubren el formato anterior ("anchored
+# summary" / prompt corto "Summarize the conversation for another agent..."
+# con el template en el system prompt del agente de compaction).
+_COMPACTION_USER_PHRASES = (
+    "you must summarize the conversation above into a structured summary",
+    "update the existing checkpoint in the conversation above into one consolidated summary",
+    "the previous response did not fill in the required summary template",
+    "create a new anchored summary from the conversation history",
+    "update the anchored summary below using the conversation history above",
+    "summarize the conversation for another agent continuing this work",
+)
+_COMPACTION_SYSTEM_PHRASES = (
+    "you are a helpful ai assistant tasked with summarizing conversations",
+    "you are summarizing a conversation for continuation by another agent",
+)
+
+
+def is_compaction_request(messages: list[ChatMessage]) -> bool:
+    """True si el último mensaje de usuario es el pedido de compaction de
+    OpenCode. Solo se mira el ÚLTIMO mensaje de usuario: un prompt de
+    referencia pegado antes en la conversación no cuenta. La detección por
+    template exige la conjunción de dos frases de cierre para no disparar
+    ante un "resuma esto" común."""
+    if not messages:
+        return False
+    last_user = _normalize_text(_last_user_text(messages))
+    if any(phrase in last_user for phrase in _COMPACTION_USER_PHRASES):
+        return True
+    if (
+        "return only the structured summary" in last_user
+        and "do not continue the task or call tools" in last_user
+    ):
+        return True
+    # Versiones legacy: el template vivía en el system prompt del agente de
+    # compaction, que solo se manda en esa request.
+    system_text = _normalize_text(
+        "\n".join(split_content(m.content)[0] for m in messages if m.role == "system")
+    )
+    return any(phrase in system_text for phrase in _COMPACTION_SYSTEM_PHRASES)
+
+
 def count_enumerated_deliverables(text: str) -> int:
     """Ítems en lista (numerada o con viñetas) del texto del turno. Es la
     señal barata de 'multi-entrega conocida de antemano' que el router usa
@@ -74,6 +126,12 @@ def resolve_mode(
     descomposición de siempre). Devuelve (mode, reason) para el log.
 
     Reglas, en orden:
+    0. Pedido de compaction de OpenCode (último mensaje de usuario con la
+       firma de `SessionCompaction`, ver is_compaction_request): direct
+       siempre, incluso con atomic-decompose explícito. La compactación
+       espera UNA respuesta de texto con el resumen; descomponerla hace
+       que las hojas contesten con tool_calls y OpenCode lo reporta como
+       "Compaction produced no summary" (visto en logs reales, 2026-12-15).
     1. Modelos virtuales explícitos mandan: atomic-direct / atomic-decompose.
     2. atomic-auto, turno que termina en resultados de tool: direct por
        defecto (el loop tool del cliente sigue abierto); el caller (main)
@@ -86,6 +144,9 @@ def resolve_mode(
        provider atomicproxy que manda el id viejo de DeepSeek), que hoy
        esperan el pipeline completo.
     """
+    if is_compaction_request(messages):
+        return "direct", "compaction_request"
+
     model_id = _normalize_model_id(requested_model)
 
     if model_id == DIRECT_MODEL:

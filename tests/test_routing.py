@@ -1,5 +1,5 @@
 from app.config import settings
-from app.routing import resolve_mode
+from app.routing import is_compaction_request, resolve_mode
 from app.schemas import ChatMessage
 
 
@@ -50,6 +50,101 @@ def test_auto_textual_multi_deliverable_goes_decompose():
 def test_auto_tool_result_turn_goes_direct_by_default():
     msgs = _msgs(("user", "lee algo"), ("tool", "contenido"))
     assert resolve_mode("atomic-auto", msgs, has_tools=True) == ("direct", "tool_result")
+
+
+# --- Compaction de OpenCode: siempre direct, incluso con decompose explícito.
+# Firmas verificadas contra el binario instalado (opencode v2.4.2,
+# SessionCompaction): el pedido llega como último mensaje de usuario.
+
+COMPACTION_INITIAL = (
+    "You MUST summarize the conversation above into a structured summary that "
+    "will be given to another agent to resume the work.\n\n"
+    "Summarize only what the user and the assistant said and did.\n\n"
+    "You MUST use this format for your response...\n\n"
+    "## Objective\n- [...]\n\n## Requirements\n- [...]\n\n"
+    "Do not continue the task or call tools.\n\n"
+    "Return only the structured summary in the requested format."
+)
+
+COMPACTION_UPDATE = (
+    "Update the existing checkpoint in the conversation above into one "
+    "consolidated summary.\n\nNewer history always takes precedence..."
+)
+
+COMPACTION_NUDGE = (
+    "The previous response did not fill in the required summary template. "
+    "Do not call tools. Return the summary as text using the exact section "
+    "headings from the template."
+)
+
+
+def test_compaction_initial_forces_direct_even_with_explicit_decompose():
+    msgs = _msgs(("user", "tarea larga"), ("assistant", "hecho parcial"), ("user", COMPACTION_INITIAL))
+    assert is_compaction_request(msgs)
+    assert resolve_mode("atomic-decompose", msgs, has_tools=True) == ("direct", "compaction_request")
+
+
+def test_compaction_update_variant_forces_direct_with_legacy_model():
+    msgs = _msgs(("user", COMPACTION_UPDATE))
+    assert resolve_mode("DeepSeek-V4.1-Flash-1017", msgs, has_tools=False) == (
+        "direct",
+        "compaction_request",
+    )
+
+
+def test_compaction_nudge_retry_forces_direct():
+    msgs = _msgs(("user", COMPACTION_NUDGE))
+    assert resolve_mode("atomic-decompose", msgs, has_tools=True) == ("direct", "compaction_request")
+
+
+def test_compaction_legacy_system_prompt_forces_direct():
+    msgs = _msgs(
+        ("system", "You are a helpful AI assistant tasked with summarizing conversations."),
+        ("user", "Summarize the conversation for another agent continuing this work."),
+    )
+    assert is_compaction_request(msgs)
+    assert resolve_mode("atomic-decompose", msgs, has_tools=False)[0] == "direct"
+
+
+def test_plain_summarize_request_is_not_compaction():
+    # Un "resuma estos documentos" común NO es compaction: en auto sigue
+    # yendo a decompose por multi-entrega enumerada.
+    text = "resuma los documentos:\n1. el informe anual\n2. el balance\n3. el acta de la reunion"
+    msgs = _msgs(("user", text))
+    assert not is_compaction_request(msgs)
+    assert resolve_mode("atomic-auto", msgs, has_tools=False) == ("decompose", "auto_multi_deliverable")
+
+
+def test_compaction_phrase_only_counts_in_last_user_message():
+    # La firma pegada antes en la conversación no dispara: manda el último
+    # mensaje de usuario, que es una tarea normal.
+    msgs = _msgs(("user", COMPACTION_INITIAL), ("assistant", "resumen"), ("user", "corrija el bug de login"))
+    assert not is_compaction_request(msgs)
+    assert resolve_mode("atomic-decompose", msgs, has_tools=False) == (
+        "decompose",
+        "explicit_decompose",
+    )
+
+
+async def test_compaction_request_bypasses_decomposition_http(client, fake_upstream):
+    fake_upstream.queue_completion(content="## Objective\n- resumen de la sesión")
+    payload = {
+        "model": "atomic-decompose",
+        "messages": [
+            {"role": "system", "content": "eres un agente de codigo"},
+            {"role": "user", "content": "tarea larga"},
+            {"role": "assistant", "content": "avance"},
+            {"role": "user", "content": COMPACTION_INITIAL},
+        ],
+        "tools": [{"type": "function", "function": {"name": "leer"}}],
+    }
+    resp = await client.post("/v1/chat/completions", json=payload)
+    assert resp.status_code == 200
+    assert resp.json()["choices"][0]["message"]["content"] == "## Objective\n- resumen de la sesión"
+    # Pass-through puro: 1 llamada sin descomposición, mensajes intactos.
+    assert len(fake_upstream.received) == 1
+    assert not fake_upstream.received[0].get("response_format")
+    assert fake_upstream.received[0]["messages"] == payload["messages"]
 
 
 async def test_direct_mode_single_upstream_call_passthrough(client, fake_upstream):
