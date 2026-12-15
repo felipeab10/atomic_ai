@@ -107,6 +107,26 @@ class UpstreamClient:
         message.setdefault("finish_reason", choice.get("finish_reason"))
         return message
 
+    async def list_models(self) -> list[dict[str, Any]]:
+        """GET /v1/models do upstream: o catálogo completo do provider (ids e
+        metadados como owned_by/provider/pricing/context_length). Usado só
+        para alimentar o catálogo local persistido (app/catalog.py) — nunca
+        para servir /v1/models do proxy, que continua listando os modelos
+        virtuais de pipeline."""
+        async with httpx.AsyncClient(timeout=settings.request_timeout_seconds) as client:
+            resp = await client.get(
+                f"{self._base_url}/v1/models",
+                headers=self._headers(),
+            )
+        if resp.status_code >= 400:
+            raise UpstreamError(f"Upstream error {resp.status_code}: {resp.text}")
+        data = resp.json()
+        models = data.get("data") if isinstance(data, dict) else data
+        if not isinstance(models, list):
+            raise UpstreamError(f"Upstream returned no model list: {data}")
+        logger.info("upstream_models count=%d", len(models))
+        return [m for m in models if isinstance(m, dict)]
+
     async def _stream_raw_chunks(
         self,
         messages: list[dict[str, Any]],

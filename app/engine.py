@@ -5,7 +5,7 @@ import json
 import logging
 import re
 import time
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass, field
 from typing import Any, Literal, Optional
 
@@ -65,6 +65,10 @@ class NodeState:
     pending_tool_calls: list[dict[str, Any]] = field(default_factory=list)
     tool_round_count: int = 0
     status: str = "pending"  # pending | paused | done
+    # Modelo sorteado para ESTE nó (random_free_subtask_models): definido na
+    # primeira resolução da folha e reutilizado em resume/reparo; "" cai
+    # para o modelo padrão do engine (settings.upstream_model via main).
+    model: str = ""
 
 
 @dataclass
@@ -266,9 +270,14 @@ class AtomicDecompositionEngine:
         model: str,
         tools: list[dict] | None = None,
         tool_choice: Any = None,
+        model_selector: Callable[[], Optional[str]] | None = None,
     ) -> None:
         self._client = client
         self._model = model
+        # Seletor de modelo por folha (só usado com
+        # settings.random_free_subtask_models): por padrão sorteia um modelo
+        # free do catálogo persistido; injetável para testes.
+        self._model_selector = model_selector
         self._tools = tools
         self._tool_choice = tool_choice
 
@@ -387,6 +396,32 @@ class AtomicDecompositionEngine:
             state = NodeState(node_id=key)
             self.node_states[key] = state
         return state
+
+    def _resolve_leaf_model(self, state: NodeState) -> str:
+        """Modelo de inferência DESTE nó: sorteado uma única vez (primeira
+        resolução) quando RANDOM_FREE_SUBTASK_MODELS está ligado e guardado
+        no NodeState — resume após tool pause e reparo do verificador reusam
+        o mesmo modelo. Sem flag, sem catálogo ou sem modelo free, cai para
+        o modelo padrão do engine. Planner/verificador/síntese/direct nunca
+        passam por aqui: seguem sempre no modelo padrão."""
+        if state.model:
+            return state.model
+        chosen: Optional[str] = None
+        if settings.random_free_subtask_models:
+            try:
+                if self._model_selector is not None:
+                    chosen = self._model_selector()
+                else:
+                    from .catalog import model_catalog
+
+                    chosen = model_catalog.pick_free_model()
+            except Exception:  # noqa: BLE001 - folha nunca morre por sorteio
+                logger.warning("leaf_model_pick_failed node=%s", state.node_id, exc_info=True)
+                chosen = None
+        state.model = chosen or self._model
+        if state.model != self._model:
+            logger.info("leaf_model_random node=%s model=%s", state.node_id, state.model)
+        return state.model
 
     def _sync_legacy_pending(self) -> None:
         """Refleja en los campos pending_* legados el primer nodo pausado
@@ -524,6 +559,7 @@ class AtomicDecompositionEngine:
         extra_messages: list[dict[str, Any]] | None = None,
         label: str = "phase",
         tool_round_count: Optional[int] = None,
+        model: Optional[str] = None,
     ) -> AsyncIterator[Event]:
         """Ejecuta una sola ronda de streaming para la fase en curso (hoja
         atómica o síntesis). No sabe cuál de las dos es — solo construye
@@ -556,7 +592,7 @@ class AtomicDecompositionEngine:
         ttft_ms: Optional[float] = None
         chunk_count = 0
         async for chunk in self._client.stream_raw(
-            messages, model=self._model, tools=phase_tools, tool_choice=phase_tool_choice
+            messages, model=model or self._model, tools=phase_tools, tool_choice=phase_tool_choice
         ):
             if ttft_ms is None:
                 ttft_ms = (time.perf_counter() - started) * 1000
@@ -571,8 +607,8 @@ class AtomicDecompositionEngine:
 
         result_text = "".join(result_parts)
         logger.info(
-            "stream_phase label=%s duration_ms=%.0f ttft_ms=%s chunks=%d output_chars=%d tool_calls=%d",
-            label, (time.perf_counter() - started) * 1000,
+            "stream_phase label=%s model=%s duration_ms=%.0f ttft_ms=%s chunks=%d output_chars=%d tool_calls=%d",
+            label, model or self._model, (time.perf_counter() - started) * 1000,
             f"{ttft_ms:.0f}" if ttft_ms is not None else None,
             chunk_count, len(result_text), len(tool_call_acc),
         )
@@ -659,6 +695,7 @@ class AtomicDecompositionEngine:
             "reasoning",
             label=f"leaf:{leaf.node_id or index}",
             tool_round_count=state.tool_round_count,
+            model=self._resolve_leaf_model(state),
         ):
             if kind == "_tool_calls_pending":
                 state.tool_round_count += 1
@@ -702,6 +739,7 @@ class AtomicDecompositionEngine:
         extra_messages: list[dict[str, Any]] | None,
         label: str,
         tool_round_count: int,
+        model: Optional[str] = None,
     ) -> tuple[list[Event], Optional[str], Optional[dict[str, Any]]]:
         """Una tentativa de hoja bufferizada: (eventos, resultado, pending)."""
         events: list[Event] = []
@@ -714,6 +752,7 @@ class AtomicDecompositionEngine:
             label=label,
             extra_messages=extra_messages,
             tool_round_count=tool_round_count,
+            model=model,
         ):
             if kind == "_phase_done":
                 result_text = payload
@@ -785,6 +824,7 @@ class AtomicDecompositionEngine:
             async with semaphore:
                 started = time.perf_counter()
                 state = self._node_state(leaf)
+                leaf_model = self._resolve_leaf_model(state)
                 system, user_text = self._leaf_phase_inputs(leaf)
                 label = f"leaf:{leaf.node_id or self._leaf_index(leaf)}"
                 events, result_text, pending = await self._run_attempt(
@@ -793,6 +833,7 @@ class AtomicDecompositionEngine:
                     extra_messages=list(state.conversation) or None,
                     label=label,
                     tool_round_count=state.tool_round_count,
+                    model=leaf_model,
                 )
 
                 # Etapa 4: verificar contra el acceptance y reparar SOLO
@@ -852,6 +893,7 @@ class AtomicDecompositionEngine:
                         extra_messages=None,
                         label=label,
                         tool_round_count=state.tool_round_count,
+                        model=leaf_model,
                     )
                     events.extend(repair_events)
                     if repair_pending is not None:
@@ -917,8 +959,9 @@ class AtomicDecompositionEngine:
                 state.status = "paused"
                 combined_tool_calls.extend(pending["tool_calls"])
                 logger.info(
-                    "dag_leaf_paused node=%s tool_calls=%d round=%d",
+                    "dag_leaf_paused node=%s model=%s tool_calls=%d round=%d",
                     self._node_key(leaf),
+                    state.model or self._model,
                     len(pending["tool_calls"]),
                     state.tool_round_count,
                 )
@@ -926,8 +969,9 @@ class AtomicDecompositionEngine:
                 # Telemetría por nodo (etapa 4): duración total del nodo
                 # (ejecución + verificación + reparos), veredicto y reparos.
                 logger.info(
-                    "node_done node=%s duration_ms=%.0f output_chars=%d verify=%s repairs=%d tool_rounds=%d",
+                    "node_done node=%s model=%s duration_ms=%.0f output_chars=%d verify=%s repairs=%d tool_rounds=%d",
                     self._node_key(leaf),
+                    state.model or self._model,
                     duration_ms,
                     len(result_text),
                     verify_status,

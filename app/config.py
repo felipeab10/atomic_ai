@@ -51,6 +51,17 @@ class Settings(BaseSettings):
     # verificación no ocurría (visto en logs reales, 2026-12-15).
     verifier_max_tokens: int = 512
 
+    # Catálogo de modelos do provider (GET /v1/models do upstream) persistido
+    # em JSON local. Com random_free_subtask_models=true (off por padrão),
+    # cada folha do pipeline decompose sorteia UM modelo "free" do catálogo
+    # (id contendo "free") e o guarda no seu NodeState — resume/reparo do
+    # mesmo nó reusam o mesmo modelo. Planner, verificador, síntese e modo
+    # direct seguem sempre no upstream_model. Sem catálogo (ou sem modelo
+    # free), a folha cai de volta para o upstream_model.
+    random_free_subtask_models: bool = False
+    models_catalog_path: str = "models_catalog.json"
+    models_catalog_ttl_seconds: float = 86400.0
+
     proxy_host: str = "127.0.0.1"
     proxy_port: int = 8000
 

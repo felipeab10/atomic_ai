@@ -36,6 +36,7 @@ app/
   engine.py     Motor de las 3 fases (descomposición, ejecución, síntesis)
   session.py    Persistencia de sesiones en memoria (pausa/reanudación)
   upstream.py   Cliente HTTP hacia el modelo upstream (OpenAI-compatible)
+  catalog.py    Catálogo de modelos del provider persistido en JSON (sorteo free por hoja)
   content.py    Utilidades para separar/recomponer contenido multimodal
   schemas.py    Modelos Pydantic del request/response (formato OpenAI)
   sse.py        Helpers para construir chunks de streaming SSE
@@ -88,13 +89,14 @@ El proxy queda disponible en `http://127.0.0.1:8000` (o el host/puerto configura
 
 - `POST /v1/chat/completions` — endpoint principal, compatible con clientes OpenAI
 - `GET /v1/models` — lista los modelos virtuales de pipeline y el upstream configurado
+- `POST /admin/models/refresh` — fuerza la actualización del catálogo de modelos del provider (`MODELS_CATALOG_PATH`)
 - `GET /healthz` — healthcheck
 
 El campo `model` del request selecciona el pipeline (el modelo real del upstream siempre es `UPSTREAM_MODEL` del `.env`):
 
 - `atomic-direct` — pass-through: una sola llamada al upstream por turno; el loop de herramientas lo conserva el agente del cliente (pensado para agentes de código).
 - `atomic-auto` — router heurístico local: direct por defecto; decompose solo con ≥3 entregas enumeradas no-de-código.
-- `atomic-decompose` — pipeline de descomposición: el planner emite un DAG plano de nodos atómicos con dependencias (`depends_on`) y criterio de aceptación; el scheduler ejecuta en paralelo los nodos independientes de cada nivel —también con tools: cada nodo guarda su propio estado de tool calls (sesión v2) y el nivel pausa emitiendo un solo `tool_calls` combinado, reanudando cada nodo con su resultado—; al terminar, cada nodo se verifica contra su criterio de aceptación y, si no cumple, se repara solo ese nodo con el motivo del verificador (hasta `MAX_NODE_REPAIRS` veces); la respuesta final se ensambla determinísticamente, sin llamada de síntesis (la síntesis queda solo como fallback ante resultados vacíos o con marca `[[NECESITA_HERRAMIENTA]]`). Cada nodo deja telemetría en el log (`node_verify`/`node_repair`/`node_done` con duración, veredicto, output_chars y tool_rounds).
+- `atomic-decompose` — pipeline de descomposición: el planner emite un DAG plano de nodos atómicos con dependencias (`depends_on`) y criterio de aceptación; el scheduler ejecuta en paralelo los nodos independientes de cada nivel —también con tools: cada nodo guarda su propio estado de tool calls (sesión v2) y el nivel pausa emitiendo un solo `tool_calls` combinado, reanudando cada nodo con su resultado—; al terminar, cada nodo se verifica contra su criterio de aceptación y, si no cumple, se repara solo ese nodo con el motivo del verificador (hasta `MAX_NODE_REPAIRS` veces); la respuesta final se ensambla determinísticamente, sin llamada de síntesis (la síntesis queda solo como fallback ante resultados vacíos o con marca `[[NECESITA_HERRAMIENTA]]`). Cada nodo deja telemetría en el log (`node_verify`/`node_repair`/`node_done` con duración, veredicto, output_chars y tool_rounds). Con `RANDOM_FREE_SUBTASK_MODELS=true`, cada hoja sorteia (una sola vez, guardado en su estado de sesión) un modelo `free` del catálogo del provider (`app/catalog.py`, refrescable con `POST /admin/models/refresh`); el log lo muestra como `leaf_model_random` y en el `model=` de `node_done`/`dag_leaf_paused`.
 - Cualquier otro id (o ninguno): decompose, por compatibilidad con clientes ya configurados.
 
 Apunta cualquier cliente compatible con la API de OpenAI (SDK oficial, agentes de código, etc.) a esta URL como `base_url`.
@@ -115,6 +117,9 @@ Variables de entorno disponibles en `.env`:
 | `VERIFY_NODES` | Si cada nodo se verifica contra su criterio de aceptación tras ejecutarse | `true` |
 | `MAX_NODE_REPAIRS` | Reparaciones por nodo cuando la verificación falla | `1` |
 | `VERIFIER_MAX_TOKENS` | Techo de tokens del veredicto del verificador | `512` |
+| `RANDOM_FREE_SUBTASK_MODELS` | Si cada hoja del pipeline decompose sorteia al azar un modelo `free` del catálogo del provider (el planner, el verificador, la síntesis y el modo direct siguen en `UPSTREAM_MODEL`; sin catálogo, la hoja cae al `UPSTREAM_MODEL`) | `false` |
+| `MODELS_CATALOG_PATH` | Ruta del JSON donde se persiste el catálogo (`GET /v1/models` del upstream, con pricing/contexto para criterios futuros) | `models_catalog.json` |
+| `MODELS_CATALOG_TTL_SECONDS` | Antigüedad máxima del catálogo persistido antes de refrescar desde el provider en el startup | `86400` |
 | `PROXY_HOST` / `PROXY_PORT` | Dirección donde escucha el proxy | `127.0.0.1:8000` |
 | `SESSION_TTL_SECONDS` | Tiempo de vida de una sesión pausada | `1800` |
 | `MAX_SESSIONS` | Máximo de sesiones en memoria | `200` |

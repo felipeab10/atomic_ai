@@ -1,0 +1,189 @@
+from __future__ import annotations
+
+import json
+import logging
+import random
+import time
+from pathlib import Path
+from typing import Any, Optional
+
+from .config import settings
+from .upstream import UpstreamClient
+
+logger = logging.getLogger("atomic.catalog")
+
+# Campos preservados do /v1/models do provider ao persistir o catálogo.
+# pricing/context_length ficam guardados desde já para os critérios de
+# seleção futuros (hoje a seleção é só aleatória entre modelos free).
+_PRESERVED_FIELDS = (
+    "id",
+    "object",
+    "owned_by",
+    "provider",
+    "display_name",
+    "name",
+    "created",
+    "context_length",
+    "pricing",
+)
+
+
+def is_free_model(model_id: Any) -> bool:
+    """Critério v1 de "free": o id contém "free". Pricing NÃO serve como
+    critério único — no provider real a maioria dos modelos com "free" no
+    id tem pricing simbólico (>0) e só uma minoria está zerada."""
+    return isinstance(model_id, str) and "free" in model_id.lower()
+
+
+def normalize_models(raw: Any) -> list[dict[str, Any]]:
+    """Normaliza a lista crua do /v1/models: só dicts com id string não
+    vazio, deduplicados por id, mantendo os metadados conhecidos e uma flag
+    `free` calculada do id."""
+    normalized: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    if not isinstance(raw, list):
+        return normalized
+    for entry in raw:
+        if not isinstance(entry, dict):
+            continue
+        model_id = entry.get("id")
+        if not isinstance(model_id, str) or not model_id.strip() or model_id in seen:
+            continue
+        seen.add(model_id)
+        item = {key: entry[key] for key in _PRESERVED_FIELDS if key in entry}
+        item["id"] = model_id
+        item["free"] = is_free_model(model_id)
+        normalized.append(item)
+    return normalized
+
+
+class ModelCatalog:
+    """Catálogo de modelos do provider: baixa GET /v1/models, persiste em
+    JSON local (MODELS_CATALOG_PATH) e sorteia modelos free para as folhas
+    do pipeline decompose quando RANDOM_FREE_SUBTASK_MODELS está ligado.
+
+    Em memória depois da primeira leitura — pick_free_model() não faz I/O
+    por folha. Falha de rede/corrupção nunca derruba o proxy: vale o que
+    já estiver em disco/memória, e sem nada o caller usa o UPSTREAM_MODEL.
+    """
+
+    def __init__(self, path: Optional[str | Path] = None) -> None:
+        self._path = Path(path or settings.models_catalog_path)
+        self._models: list[dict[str, Any]] = []
+        self._fetched_at: Optional[float] = None
+        self._loaded = False
+
+    @property
+    def path(self) -> Path:
+        return self._path
+
+    @property
+    def models(self) -> list[dict[str, Any]]:
+        return list(self._models)
+
+    @property
+    def fetched_at(self) -> Optional[float]:
+        return self._fetched_at
+
+    @property
+    def free_model_ids(self) -> list[str]:
+        return [m["id"] for m in self._models if m.get("free")]
+
+    def is_stale(self, ttl_seconds: Optional[float] = None) -> bool:
+        ttl = settings.models_catalog_ttl_seconds if ttl_seconds is None else ttl_seconds
+        if self._fetched_at is None:
+            return True
+        return (time.time() - self._fetched_at) > ttl
+
+    # ------------------------------------------------------------------
+    # Persistência
+    # ------------------------------------------------------------------
+
+    def load_from_disk(self) -> bool:
+        self._loaded = True
+        try:
+            raw_text = self._path.read_text(encoding="utf-8")
+        except FileNotFoundError:
+            return False
+        except OSError:
+            logger.warning("models_catalog: erro ao ler %s", self._path, exc_info=True)
+            return False
+        try:
+            payload = json.loads(raw_text)
+        except json.JSONDecodeError:
+            logger.warning("models_catalog: JSON inválido em %s, ignorando", self._path)
+            return False
+        entries = payload.get("models") if isinstance(payload, dict) else payload
+        fetched_at = payload.get("fetched_at") if isinstance(payload, dict) else None
+        self._models = normalize_models(entries)
+        self._fetched_at = float(fetched_at) if isinstance(fetched_at, (int, float)) else None
+        return bool(self._models)
+
+    def save_to_disk(
+        self, models: list[dict[str, Any]], fetched_at: Optional[float] = None
+    ) -> list[dict[str, Any]]:
+        normalized = normalize_models(models)
+        self._models = normalized
+        self._fetched_at = time.time() if fetched_at is None else fetched_at
+        self._loaded = True
+        payload = {"fetched_at": self._fetched_at, "models": normalized}
+        try:
+            tmp_path = self._path.with_suffix(self._path.suffix + ".tmp")
+            tmp_path.write_text(
+                json.dumps(payload, ensure_ascii=False, indent=1), encoding="utf-8"
+            )
+            tmp_path.replace(self._path)
+        except OSError:
+            logger.warning("models_catalog: erro ao gravar %s", self._path, exc_info=True)
+        return normalized
+
+    def replace(
+        self, models: list[dict[str, Any]], fetched_at: Optional[float] = None
+    ) -> list[dict[str, Any]]:
+        """Substitui o catálogo em memória sem tocar o disco (testes)."""
+        self._models = normalize_models(models)
+        self._fetched_at = time.time() if fetched_at is None else fetched_at
+        self._loaded = True
+        return self._models
+
+    # ------------------------------------------------------------------
+    # Refresh a partir do provider
+    # ------------------------------------------------------------------
+
+    async def refresh(
+        self, client: UpstreamClient, *, force: bool = False
+    ) -> list[dict[str, Any]]:
+        if not self._loaded:
+            self.load_from_disk()
+        if self._models and not force and not self.is_stale():
+            return self._models
+        try:
+            raw = await client.list_models()
+        except Exception:  # noqa: BLE001 - catálogo nunca derruba o proxy
+            logger.warning("models_catalog: refresh falhou, mantendo cache atual", exc_info=True)
+            return self._models
+        if not raw:
+            logger.warning("models_catalog: upstream devolveu lista vazia, mantendo cache atual")
+            return self._models
+        saved = self.save_to_disk(raw)
+        logger.info(
+            "models_catalog refreshed path=%s total=%d free=%d",
+            self._path, len(saved), len(self.free_model_ids),
+        )
+        return saved
+
+    # ------------------------------------------------------------------
+    # Seleção (v1: aleatória entre free; critérios entram aqui depois)
+    # ------------------------------------------------------------------
+
+    def pick_free_model(self, rng: Optional[random.Random] = None) -> Optional[str]:
+        if not self._loaded:
+            self.load_from_disk()
+        ids = self.free_model_ids
+        if not ids:
+            return None
+        return (rng or random).choice(ids)
+
+
+# Singleton do processo (startup/endpoint de refresh e o engine leem daqui).
+model_catalog = ModelCatalog()

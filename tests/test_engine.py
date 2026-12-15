@@ -356,7 +356,7 @@ async def test_run_logs_phase_timing(fake_upstream, caplog):
 
     assert "fase1_decomposition depth=0 duration_ms=" in caplog.text
     assert "caller_system_chars=14" in caplog.text
-    assert "stream_phase label=leaf:n1 duration_ms=" in caplog.text
+    assert "stream_phase label=leaf:n1 model=test-model duration_ms=" in caplog.text
     assert "ttft_ms=" in caplog.text
 
 
@@ -534,7 +534,7 @@ async def test_node_failing_verify_is_repaired(fake_upstream, caplog):
     assert "reparo" in repair_user and "falta el codigo HOLA123" in repair_user
     assert "node_verify node=n1 ok=false" in caplog.text
     assert "node_repair node=n1 attempt=1" in caplog.text
-    assert "node_done node=n1 duration_ms=" in caplog.text and "verify=repaired repairs=1" in caplog.text
+    assert "node_done node=n1 model=test-model duration_ms=" in caplog.text and "verify=repaired repairs=1" in caplog.text
 
 
 async def test_node_verify_exhausts_repairs_keeps_best_effort(fake_upstream, caplog):

@@ -5,6 +5,7 @@ import copy
 import json
 import logging
 import uuid
+from contextlib import asynccontextmanager
 from collections.abc import AsyncIterator
 from dataclasses import dataclass, field
 from typing import Any, Optional
@@ -13,6 +14,7 @@ from fastapi import FastAPI
 from fastapi.responses import JSONResponse, StreamingResponse
 
 from . import sse
+from .catalog import model_catalog
 from .config import settings
 from .content import split_content
 from .engine import AtomicDecompositionEngine, Event, GoalContext
@@ -35,7 +37,21 @@ from .session import (
 )
 from .upstream import UpstreamClient, UpstreamError
 
-app = FastAPI(title="Atomic Decomposition Proxy")
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    # Com RANDOM_FREE_SUBTASK_MODELS ligado, o catálogo de modelos do
+    # provider é baixado/persistido na subida (se já houver um JSON fresco
+    # em disco, refresh() nem chama o upstream). Falha aqui nunca impede o
+    # server de subir: sem catálogo, as folhas usam o UPSTREAM_MODEL.
+    if settings.random_free_subtask_models:
+        try:
+            await model_catalog.refresh(UpstreamClient())
+        except Exception:  # noqa: BLE001
+            logger.exception("models_catalog: refresh no startup falhou")
+    yield
+
+
+app = FastAPI(title="Atomic Decomposition Proxy", lifespan=lifespan)
 
 logger = logging.getLogger("atomic.routing")
 
@@ -363,6 +379,22 @@ async def list_models() -> dict:
             {"id": model_id, "object": "model", "owned_by": "atomic-proxy"}
             for model_id in model_ids
         ],
+    }
+
+
+@app.post("/admin/models/refresh")
+async def refresh_models_catalog() -> dict:
+    """Força a atualização do catálogo de modelos do provider
+    (GET /v1/models do upstream) persistido em MODELS_CATALOG_PATH.
+    Retorna o estado atual do catálogo (total/free/fetched_at) mesmo se o
+    upstream falhar — nesse caso vale o cache anterior."""
+    await model_catalog.refresh(UpstreamClient(), force=True)
+    return {
+        "status": "ok",
+        "path": str(model_catalog.path),
+        "fetched_at": model_catalog.fetched_at,
+        "total_models": len(model_catalog.models),
+        "free_models": len(model_catalog.free_model_ids),
     }
 
 
