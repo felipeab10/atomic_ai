@@ -127,6 +127,8 @@ Variables de entorno disponibles en `.env`:
 | `MODEL_SELECTION_PATH` | Ruta del JSON del pool de sorteio (`{"disabled": [...]}`): modelos desligados en el panel `/admin`; persiste entre reinicios y refreshes del catálogo | `model_selection.json` |
 | `MODELS_CATALOG_TTL_SECONDS` | Antigüedad máxima del catálogo persistido antes de refrescar desde el provider en el startup | `86400` |
 | `PROXY_HOST` / `PROXY_PORT` | Dirección donde escucha el proxy | `127.0.0.1:8000` |
+| `REQUEST_TIMEOUT_SECONDS` | Timeout por lectura/conexión de httpx hacia el upstream | `120` |
+| `STREAM_TOTAL_TIMEOUT_SECONDS` | Techo de duración total (wall-clock) de una llamada al upstream (stream o no): corta streams slow-drip que nunca disparan el timeout por lectura, con `UpstreamError` (log `upstream_total_timeout`) → cooldown+fallback en la hoja. `0` desactiva | `300` |
 | `SESSION_TTL_SECONDS` | Tiempo de vida de una sesión pausada | `1800` |
 | `MAX_SESSIONS` | Máximo de sesiones en memoria | `200` |
 | `EXPOSE_REASONING_CONTENT` | Si se expone el proceso interno como `reasoning_content` | `true` |

@@ -85,6 +85,13 @@ class Settings(BaseSettings):
     proxy_port: int = 8000
 
     request_timeout_seconds: float = 120.0
+    # Techo de duración TOTAL (wall-clock) de una llamada al upstream, stream
+    # o no: el timeout de httpx es por lectura, así que un stream que gotea
+    # lento (chunk cada <120s pero 10+ min en total, visto en logs reales
+    # 2026-12-15: hoja trabada en muse-ember sin completar nunca) jamás lo
+    # dispara. Al superarlo se corta con UpstreamError -> la hoja entra en
+    # cooldown y cae al fallback de modelo. 0 = sin techo total.
+    stream_total_timeout_seconds: float = 300.0
 
     session_ttl_seconds: float = 1800.0
     max_sessions: int = 200

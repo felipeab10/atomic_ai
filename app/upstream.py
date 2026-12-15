@@ -1,3 +1,4 @@
+import asyncio
 import json
 import logging
 import time
@@ -19,6 +20,13 @@ class UpstreamClient:
     def __init__(self) -> None:
         self._base_url = settings.upstream_base_url.rstrip("/")
         self._api_key = settings.resolved_api_key()
+
+    def _total_timeout(self) -> Optional[float]:
+        """Techo de duración total por llamada (None = sin techo). El
+        timeout de httpx es por lectura: un stream slow-drip nunca lo
+        dispara, por eso hace falta este deadline de wall-clock."""
+        limit = settings.stream_total_timeout_seconds
+        return limit if limit and limit > 0 else None
 
     def _headers(self) -> dict[str, str]:
         return {
@@ -79,11 +87,25 @@ class UpstreamClient:
         started = time.perf_counter()
         try:
             async with httpx.AsyncClient(timeout=settings.request_timeout_seconds) as client:
-                resp = await client.post(
+                request = client.post(
                     f"{self._base_url}/v1/chat/completions",
                     headers=self._headers(),
                     json=payload,
                 )
+                total_limit = self._total_timeout()
+                if total_limit is not None:
+                    try:
+                        resp = await asyncio.wait_for(request, timeout=total_limit)
+                    except asyncio.TimeoutError:
+                        logger.warning(
+                            "upstream_total_timeout model=%s limit_s=%.0f",
+                            model, total_limit,
+                        )
+                        raise UpstreamError(
+                            f"Upstream total timeout model={model} limit={total_limit:.0f}s"
+                        )
+                else:
+                    resp = await request
         except httpx.HTTPError as exc:
             # Timeout/conexión: UpstreamError uniforme para que main responda
             # 502/SSE gracioso en vez de filtrar un traceback 500 (visto en
@@ -208,7 +230,39 @@ class UpstreamClient:
                 ttft_ms: Optional[float] = None
                 chunk_count = 0
                 usage: dict[str, Any] = {}
-                async for line in resp.aiter_lines():
+                total_limit = self._total_timeout()
+
+                async def _next_line(aiter: Any) -> Optional[str]:
+                    try:
+                        return await aiter.__anext__()
+                    except StopAsyncIteration:
+                        return None
+
+                # Deadline total de wall-clock por línea: wait_for acota la
+                # ESPERA de cada línea al tiempo restante, así un stream
+                # slow-drip (chunk cada <120s, nunca dispararía el timeout
+                # por lectura de httpx) se corta al superar el límite.
+                line_iter = resp.aiter_lines().__aiter__()
+                while True:
+                    if total_limit is None:
+                        line = await _next_line(line_iter)
+                    else:
+                        remaining = total_limit - (time.perf_counter() - started)
+                        try:
+                            line = await asyncio.wait_for(
+                                _next_line(line_iter), timeout=remaining
+                            )
+                        except asyncio.TimeoutError:
+                            logger.warning(
+                                "upstream_total_timeout model=%s elapsed_ms=%.0f limit_s=%.0f chunks=%d",
+                                model, (time.perf_counter() - started) * 1000,
+                                total_limit, chunk_count,
+                            )
+                            raise UpstreamError(
+                                f"Upstream total timeout model={model} limit={total_limit:.0f}s"
+                            )
+                    if line is None:
+                        break
                     if not line.startswith("data:"):
                         continue
                     data_str = line[len("data:"):].strip()
