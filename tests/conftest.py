@@ -123,6 +123,10 @@ def _fake_upstream_url(monkeypatch: pytest.MonkeyPatch) -> None:
     ficticio que solo respx conoce, sin importar qué backend tenga configurado
     el desarrollador localmente."""
     monkeypatch.setattr(settings, "upstream_base_url", "http://fake-upstream.test")
+    # El .env local del desarrollador puede traer la flag prendida: los tests
+    # parten del default (off) y prenden la flag explícitamente cuando la
+    # necesitan (ver tests/test_catalog.py).
+    monkeypatch.setattr(settings, "random_free_subtask_models", False)
 
 
 @pytest.fixture

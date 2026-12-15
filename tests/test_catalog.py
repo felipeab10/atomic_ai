@@ -230,6 +230,24 @@ async def test_sorteo_sin_resultado_cae_al_modelo_padrao(fake_upstream, monkeypa
     assert fake_upstream.received[1]["model"] == "test-model"
 
 
+async def test_reasoning_en_ingles_y_muestra_el_modelo_de_la_subtarea(fake_upstream, monkeypatch):
+    monkeypatch.setattr(settings, "random_free_subtask_models", True)
+    fake_upstream.queue_completion(content='{"atomic": true, "subtasks": []}')
+    fake_upstream.queue_stream(pieces=["ok"])
+
+    engine = _engine(fake_upstream, selector=lambda: "free/hoja")
+    events = [e async for e in engine.run()]
+
+    reasoning_text = "".join(p for k, p in events if k == "reasoning")
+    assert "Phase 1 of 3." in reasoning_text
+    assert "Atomic task 1/1:" in reasoning_text
+    assert "(model: free/hoja)" in reasoning_text
+    assert "Phase 3 of 3 skipped" in reasoning_text
+    # Nada de la narración vieja en español.
+    assert "Fase 1 de 3" not in reasoning_text
+    assert "Tarea atómica" not in reasoning_text
+
+
 async def test_verificador_queda_en_modelo_padrao_aunque_hoja_sea_free(fake_upstream, monkeypatch):
     monkeypatch.setattr(settings, "random_free_subtask_models", True)
     fake_upstream.queue_completion(

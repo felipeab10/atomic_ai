@@ -249,7 +249,7 @@ def _collect_atomic_leaves(node: TaskNode) -> list[TaskNode]:
 def _render_dag(root: TaskNode) -> list[str]:
     lines: list[str] = []
     for child in root.children:
-        deps = f" (depende de: {', '.join(child.depends_on)})" if child.depends_on else ""
+        deps = f" (depends on: {', '.join(child.depends_on)})" if child.depends_on else ""
         lines.append(f"- [{child.node_id or '?'}] {child.description}{deps}")
     return lines
 
@@ -257,7 +257,7 @@ def _render_dag(root: TaskNode) -> list[str]:
 def _render_tree(node: TaskNode, depth: int = 0) -> list[str]:
     lines: list[str] = []
     for child in node.children:
-        marker = " (atómica)" if child.is_atomic else ""
+        marker = " (atomic)" if child.is_atomic else ""
         lines.append("  " * depth + f"- {child.description}{marker}")
         lines.extend(_render_tree(child, depth + 1))
     return lines
@@ -489,7 +489,7 @@ class AtomicDecompositionEngine:
         recursión de árbol anterior (una clasificación por nodo). El planner
         nunca recibe tools funcionales (json_object + tool-calling es
         frágil); sí recibe su descripción como texto (_tools_summary)."""
-        yield ("reasoning", "Pensando en las subtareas iniciales.\n\n")
+        yield ("reasoning", "Thinking about the initial subtasks.\n\n")
 
         system = self._decomposition_system()
         user_text = prompts.DAG_USER_PROMPT.format(
@@ -530,14 +530,14 @@ class AtomicDecompositionEngine:
         node.children = dag_nodes
 
         if len(dag_nodes) == 1:
-            yield ("reasoning", "Es atómica, no se subdivide más.\n\n")
+            yield ("reasoning", "It is atomic; no further subdivision.\n\n")
         else:
             dag_lines = "\n".join(
                 f"- [{child.node_id}] {child.description}"
-                + (f" (depende de: {', '.join(child.depends_on)})" if child.depends_on else "")
+                + (f" (depends on: {', '.join(child.depends_on)})" if child.depends_on else "")
                 for child in dag_nodes
             )
-            yield ("reasoning", f"Subtareas (DAG):\n{dag_lines}\n\n")
+            yield ("reasoning", f"Subtasks (DAG):\n{dag_lines}\n\n")
 
     async def build_task_tree(self) -> AsyncIterator[Event]:
         """Compatibilidad: el 'árbol' de la etapa 2 es la raíz con el DAG
@@ -583,7 +583,7 @@ class AtomicDecompositionEngine:
             phase_tools, phase_tool_choice = None, None
             yield (
                 emit_kind,
-                "\n\n[límite de rondas de herramientas alcanzado, respondo con lo que hay disponible]\n\n",
+                "\n\n[tool-call round limit reached, answering with whatever is available]\n\n",
             )
 
         result_parts: list[str] = []
@@ -618,7 +618,7 @@ class AtomicDecompositionEngine:
             if emit_kind == "reasoning":
                 yield (
                     "reasoning",
-                    "\n\nSe requiere usar una herramienta antes de continuar; interrumpo el resto del proceso.\n\n",
+                    "\n\nA tool must be used before continuing; pausing the rest of the process.\n\n",
                 )
             yield ("_tool_calls_pending", {"content": result_text or None, "tool_calls": tool_calls})
             return
@@ -679,15 +679,15 @@ class AtomicDecompositionEngine:
         convierte en ("tool_calls", ...) hacia afuera (y pausa) o no."""
         index = self._leaf_index(leaf)
         total = len(self.leaves)
-        label = leaf.description if leaf.depth > 0 else "la solicitud"
-        yield ("reasoning", f"Tarea atómica {index + 1}/{total}: {label}\n\n")
-
+        label = leaf.description if leaf.depth > 0 else "the request"
         system, user_text = self._leaf_phase_inputs(leaf)
         state = self._node_state(leaf)
         state.conversation = []
         state.pending_tool_calls = []
         state.tool_round_count = 0
         state.status = "pending"
+        leaf_model = self._resolve_leaf_model(state)
+        yield ("reasoning", f"Atomic task {index + 1}/{total}: {label} (model: {leaf_model})\n\n")
 
         async for kind, payload in self._run_phase(
             system,
@@ -695,7 +695,7 @@ class AtomicDecompositionEngine:
             "reasoning",
             label=f"leaf:{leaf.node_id or index}",
             tool_round_count=state.tool_round_count,
-            model=self._resolve_leaf_model(state),
+            model=leaf_model,
         ):
             if kind == "_tool_calls_pending":
                 state.tool_round_count += 1
@@ -938,13 +938,13 @@ class AtomicDecompositionEngine:
             duration_ms,
         ) in results:
             index = self._leaf_index(leaf)
+            state = self._node_state(leaf)
             yield (
                 "reasoning",
-                f"Tarea atómica {index + 1}/{len(self.leaves)}: {leaf.description}\n\n",
+                f"Atomic task {index + 1}/{len(self.leaves)}: {leaf.description} (model: {state.model or self._model})\n\n",
             )
             for event in events:
                 yield event
-            state = self._node_state(leaf)
             if pending is not None:
                 state.tool_round_count += 1
                 state.conversation.extend(pending_prefix)
@@ -1015,7 +1015,7 @@ class AtomicDecompositionEngine:
         self.node_states = {}
         self.leaves = _collect_atomic_leaves(self.root)
         total = len(self.leaves)
-        yield ("reasoning", f"Fase 2 de 3. Implemento las {total} tareas atómicas.\n\n")
+        yield ("reasoning", f"Phase 2 of 3. Running the {total} atomic tasks.\n\n")
         async for event in self._execute_dag():
             yield event
 
@@ -1128,28 +1128,28 @@ class AtomicDecompositionEngine:
             if len(self.leaves) == 1:
                 yield (
                     "reasoning",
-                    "Fase 3 de 3 omitida: una sola tarea atómica, uso su resultado directamente como respuesta final.\n",
+                    "Phase 3 of 3 skipped: single atomic task, using its result directly as the final answer.\n",
                 )
             else:
                 yield (
                     "reasoning",
-                    "Fase 3 de 3 omitida: ensamblo los resultados de forma determinística, sin llamada de síntesis.\n",
+                    "Phase 3 of 3 skipped: assembling the results deterministically, no synthesis call.\n",
                 )
             yield ("content", self._assemble_deterministically())
             return
 
         yield (
             "reasoning",
-            "Fase 3 de 3. Listo, todas las tareas atómicas trabajadas correctamente, procedo a dar la respuesta final.\n",
+            "Phase 3 of 3. Done, all atomic tasks completed; producing the final answer.\n",
         )
         async for event in self.synthesize_final():
             yield event
 
     async def run(self) -> AsyncIterator[Event]:
-        yield ("reasoning", "Fase 1 de 3. Primero comienzo dividiendo la tarea en sus subtareas atómicas.\n\n")
+        yield ("reasoning", "Phase 1 of 3. First, breaking the task down into its atomic subtasks.\n\n")
         async for event in self.build_task_tree():
             yield event
-        yield ("reasoning", "Listo, tenemos la lista completa del árbol de tareas hasta sus subtareas atómicas.\n\n")
+        yield ("reasoning", "Done, we have the complete list of atomic subtasks.\n\n")
         tree_lines = _render_dag(self.root)
         if tree_lines:
             yield ("reasoning", "\n".join(tree_lines) + "\n\n")
